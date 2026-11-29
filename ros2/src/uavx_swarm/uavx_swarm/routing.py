@@ -7,7 +7,7 @@ a UAV, and it has to do so from local information.
 
 How it works
 
-  Neighbour quality   every frame carries its sender's per-sender sequence number, so a
+  Neighbour quality   each beacon carries its sender's broadcast sequence number, so a
                       receiver measures the delivery ratio of each neighbour over a sliding
                       `window_s` from the gaps in that sequence. ETX of a hop is 1 / ratio -
                       the expected number of transmissions to get one frame through.
@@ -30,9 +30,8 @@ How it works
                       dropped, so a UAV that goes quiet (failed, out of range, radio out)
                       stops being used as a hop within a second or two.
 
-A node with no usable neighbour has `connected` False and route cost infinity: that is the
-signal the companion uses to buffer reports and, if nothing improves, to fly back into
-contact.
+A node with no usable neighbour has no route. The companion holds position until
+a route returns, and the endpoint keeps unacknowledged frames in its radio outbox.
 """
 from __future__ import annotations
 
@@ -41,6 +40,21 @@ from collections import deque
 from dataclasses import dataclass
 
 GCS_COST = 0.0
+
+
+def reachable_nodes(root: str, edges) -> set[str]:
+    """Nodes attached to the root through undirected radio links."""
+    adjacent = {}
+    for a, b in edges:
+        adjacent.setdefault(a, set()).add(b)
+        adjacent.setdefault(b, set()).add(a)
+    reached, todo = {root}, [root]
+    while todo:
+        for peer in adjacent.get(todo.pop(), ()):
+            if peer not in reached:
+                reached.add(peer)
+                todo.append(peer)
+    return reached
 
 
 @dataclass(frozen=True)
@@ -93,6 +107,7 @@ class RouteTable:
         self.cost: float = math.inf
         self.hops: int = 0
         self.changes = 0
+        self.local_links: set[str] | None = None
 
     # ------------------------------------------------------------------ inputs
     def on_frame(self, src: str, seq: int, t: float) -> None:
@@ -128,6 +143,22 @@ class RouteTable:
         if n.last_t == -math.inf:
             n.last_t = t
 
+    def observe_links(self, links) -> bool:
+        """Read only this radio's neighbour signals from the emulated channel."""
+        up = set()
+        for link in links:
+            if link.up and link.pdr > 0.0:
+                if link.a == self.id:
+                    up.add(link.b)
+                elif link.b == self.id:
+                    up.add(link.a)
+        changed = self.local_links != up
+        self.local_links = up
+        return changed
+
+    def link_available(self, peer: str) -> bool:
+        return bool(peer) and (self.local_links is None or peer in self.local_links)
+
     def drop(self, node_id: str) -> None:
         self.neighbours.pop(node_id, None)
         self._seen.pop(node_id, None)
@@ -139,9 +170,9 @@ class RouteTable:
         """Recompute the next hop. Returns True when it changed."""
         best, best_cost, best_hops = "", math.inf, 0
         for n in self.neighbours.values():
-            if not n.fresh(t, self.p.stale_s) or n.pdr < self.p.min_usable_pdr:
+            if not self.link_available(n.id) or not n.fresh(t, self.p.stale_s) or n.pdr < self.p.min_usable_pdr:
                 continue
-            if n.cost is math.inf or n.next_hop == self.id:       # it routes through us: a loop
+            if not math.isfinite(n.cost) or n.next_hop == self.id:       # it routes through us: a loop
                 continue
             if n.id != self.gcs_id and n.hops + 1 > self.p.max_hops:
                 continue
@@ -150,9 +181,10 @@ class RouteTable:
                 best, best_cost, best_hops = n.id, total, (0 if n.id == self.gcs_id else n.hops) + 1
 
         cur = self.neighbours.get(self.next_hop)
-        if best and cur is not None and self.next_hop != best and cur.fresh(t, self.p.stale_s) \
-                and cur.pdr >= self.p.min_usable_pdr and cur.cost is not math.inf \
-                and cur.next_hop != self.id and cur.cost < best_cost:
+        if best and cur is not None and self.next_hop != best and self.link_available(cur.id) \
+                and cur.fresh(t, self.p.stale_s) \
+                and cur.pdr >= self.p.min_usable_pdr and math.isfinite(cur.cost) \
+                and cur.next_hop != self.id and cur.cost < best_cost and cur.hops + 1 <= self.p.max_hops:
             keep = cur.cost + link_cost(cur.pdr, self.p)
             if keep <= best_cost * (1.0 + self.p.hysteresis):
                 best, best_cost, best_hops = cur.id, keep, (0 if cur.id == self.gcs_id else cur.hops) + 1
@@ -173,25 +205,23 @@ class RouteTable:
         return self.next_hop == self.gcs_id
 
     def best_relay(self, t: float) -> tuple[str, float]:
-        """The neighbour (not the GCS) with the lowest cost - whom to ferry data to."""
+        """The reachable peer with the lowest advertised cost to the GCS."""
         best, cost = "", math.inf
         for n in self.neighbours.values():
-            if n.id == self.gcs_id or not n.fresh(t, self.p.stale_s) or n.cost is math.inf:
-                continue
-            if n.cost < cost:
+            if n.id != self.gcs_id and n.fresh(t, self.p.stale_s) and n.cost < cost:
                 best, cost = n.id, n.cost
         return best, cost
 
     def advert(self) -> dict:
         """What this node puts in its status broadcast."""
-        return {"cost": None if self.cost is math.inf else round(self.cost, 3),
+        return {"cost": None if not math.isfinite(self.cost) else round(self.cost, 3),
                 "next_hop": self.next_hop, "hops": self.hops}
 
     def to_dict(self, t: float = 0.0) -> dict:
         return {"id": self.id, "next_hop": self.next_hop, "hops": self.hops,
-                "cost": None if self.cost is math.inf else round(self.cost, 3),
+                "cost": None if not math.isfinite(self.cost) else round(self.cost, 3),
                 "connected": self.connected,
                 "neighbours": {n.id: {"pdr": round(n.pdr, 3),
-                                      "cost": None if n.cost is math.inf else round(n.cost, 3),
+                                      "cost": None if not math.isfinite(n.cost) else round(n.cost, 3),
                                       "fresh": n.fresh(t, self.p.stale_s)}
                                for n in sorted(self.neighbours.values(), key=lambda x: x.id)}}

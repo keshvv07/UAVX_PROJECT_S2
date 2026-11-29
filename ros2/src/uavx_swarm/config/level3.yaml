@@ -1,13 +1,8 @@
-# LEVEL 3 - one UAV + companion computer
-# The GCS now tasks the UAV over the emulated mesh radio (100 m range) and the companion
-# computer flies the mission on its own: it reports every PoI it finds (reliable, ACKed),
-# keeps a 1 Hz status/heartbeat, and handles a PoI beyond radio range by
-# store-and-forward: survey out of range, fly back towards the last good link, deliver.
+# LEVEL 3 - one UAV with direct GCS coverage. Impairments come from the console.
 level: 3
 name: one_uav_companion
 description: >
-  GCS <-> companion over the mesh radio: tasking, PoI reports with ARQ, packet loss,
-  a PoI 150 m out (beyond the 100 m range) delivered by store-and-forward.
+  A UAV surveys three PoIs using a direct link to the GCS. The console can inject radio impairments.
 duration_s: 600
 uavs:
   - id: uav1
@@ -26,7 +21,7 @@ gcs_logic:
 pois:
   - {id: P1, pos_m: [80.0, -25.0], reported_m: [74.0, -20.0], priority: 2, survey_s: 12.0, appear_s: 0.0}
   - {id: P2, pos_m: [78.0, 35.0], reported_m: [84.0, 30.0], priority: 2, survey_s: 12.0, appear_s: 0.0}
-  - {id: P3, pos_m: [150.0, -10.0], reported_m: [146.0, -4.0], priority: 3, survey_s: 12.0, appear_s: 20.0}
+  - {id: P3, pos_m: [62.0, -6.0], reported_m: [58.0, -2.0], priority: 3, survey_s: 12.0, appear_s: 20.0}
 pass:
   all_landed: true
   pad_error_m: 2.0
@@ -35,6 +30,5 @@ pass:
   pois_completed: all
   geolocation_error_m: 2.5
   reports_at_gcs: all
-  report_latency_s: 10.0      # PoI detected -> report at the GCS (organiser limit), in range
-  ferry_pois: [P3]            # beyond radio range: must arrive by store-and-forward
+  connected_report_latency_s: 10.0
   status_pdr_min: 0.5

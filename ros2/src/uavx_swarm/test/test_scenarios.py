@@ -31,16 +31,14 @@ PASS_KEYS = {
     "all_landed", "allow_failure_of", "pad_error_m", "max_speed_mps", "max_alt_m",
     "min_separation_m", "waypoints_reached", "pois_detected", "geolocation_error_m",
     "images_saved", "reports_at_gcs", "disturbances_handled", "report_latency_s",
-    "live_report_latency_s", "live_pois", "ferry_pois", "pois_completed",
+    "live_report_latency_s", "live_pois", "pois_completed",
     "reallocations_min", "max_lost_declarations", "failure_detection_max_s",
     "status_pdr_min", "emergency_poi", "coverage_fraction_min", "sectors_covered",
-    "multi_hop_reports_min", "relays_on_station_min", "ferry_delivered",
+    "multi_hop_reports_min", "relays_on_station_min",
     "max_report_hops", "comm_range_limit", "endurance_respected",
     # connected-chain rules (policy: connected, Level 5)
-    "connected_report_latency_s", "max_concurrent_ferries", "single_owner",
-    "network_connectivity_min", "relayed_reports_min",
+    "connected_report_latency_s", "single_owner", "relayed_reports_min",
 }
-POLICIES = {"legacy", "connected"}
 COMPONENTS = {"bench_check", "companion", "poi_detector", "radio_net", "gcs",
               "scenario_manager", "control_panel", "pov_viewer", "mission_monitor"}
 
@@ -71,7 +69,6 @@ def test_scenario_loads_and_is_consistent(name):
             assert math.dist(pads[a], pads[b]) >= 5.0, f"{name}: pads {a} and {b} are too close"
     assert os.path.isfile(os.path.join(GAZEBO, "worlds", f"{sc['world']}.sdf")), \
         f"{name}: no world file for {sc['world']}"
-    assert sc.get("policy", "legacy") in POLICIES, f"{name}: unknown policy {sc.get('policy')!r}"
 
 
 @pytest.mark.parametrize("name", SCENARIOS)
@@ -149,8 +146,7 @@ def test_gc1_can_route_a_live_report_from_the_farthest_poi(gc1):
     assert all(math.dist(poi["pos_m"], tree[:2]) > gc1["targets"]["min_tree_m"]
                for tree in m.canopy.trees)
     logic = gc1["gcs_logic"]
-    assert logic["stage_escorts"] and poi["priority"] >= logic["escort_priority"]
-    budget = len(gc1["uavs"]) - logic["min_surveyors"]
+    budget = len(gc1["uavs"]) - 1
     assert len(gc1["uavs"]) == 14 and budget == logic["max_relays"] == 13
 
     # The relays are positioned using the approximate report given to the GCS.
@@ -181,7 +177,7 @@ def test_gc1_honours_every_numeric_constraint(gc1):
     assert gc1["ap_params"]["WP_SPD"] <= 10            # Q12: 10 m/s recommended
     assert gc1["pass"]["max_alt_m"] <= 100             # 100 m ceiling
     assert gc1["companion"]["battery"]["endurance_min"] == 20.0        # Q7
-    assert gc1["pass"]["live_report_latency_s"] == 10.0               # Q23
+    assert gc1["pass"]["connected_report_latency_s"] == 10.0               # Q23
     assert load_radio_params(gc1).max_range_m == 100.0                # Q13
     assert gc1["companion"]["cruise_speed_mps"] <= gc1["ap_params"]["WP_SPD"]
     assert gc1["gcs_logic"]["speed_mps"] <= gc1["ap_params"]["WP_SPD"]
@@ -194,7 +190,7 @@ def test_gc1_honours_every_numeric_constraint(gc1):
 
 
 def test_gc1_sectors_fit_inside_one_battery(gc1):
-    """Every sector leaves room for a ferry trip and the flight home."""
+    """Each sector route by itself leaves room for transit and recovery."""
     from uavx_swarm.coverage import lane_spacing_m, lanes, sweep_time_s
     m = WorldMap.load(os.path.join(GAZEBO, "maps", "forest_rescue.yaml"))
     gcs = tuple(gc1["gcs"]["position_m"])
@@ -213,7 +209,7 @@ def test_gc1_relay_heights_keep_the_separation_minimum(gc1):
     gap = gc1["relay"]["relay_alt_m"] - gc1["gcs_logic"]["survey_alt_m"]
     assert gap >= gc1["pass"]["min_separation_m"]
     assert gc1["relay"]["relay_alt_m"] <= gc1["pass"]["max_alt_m"]
-    # and every UAV transits at its own height, so five can leave one apron
+    # Preferred cruise heights fit inside the same altitude limit.
     alts = sorted(u["cruise_alt_m"] for u in gc1["uavs"])
     assert len(set(alts)) == len(alts)
     assert all(b - a >= 3.0 for a, b in zip(alts, alts[1:]))
@@ -244,8 +240,8 @@ def test_gc1_asks_the_referee_for_the_organisers_metrics(gc1):
     """Q42: the evaluation parameters have to be scored, not just logged."""
     p = gc1["pass"]
     for key in ("coverage_fraction_min", "pois_detected", "pois_completed", "reports_at_gcs",
-                "live_report_latency_s", "comm_range_limit", "endurance_respected",
-                "multi_hop_reports_min", "ferry_delivered", "disturbances_handled",
+                "connected_report_latency_s", "comm_range_limit", "endurance_respected",
+                "multi_hop_reports_min", "disturbances_handled",
                 "min_separation_m", "max_speed_mps"):
         assert key in p, f"gc1 does not ask the referee to check {key}"
 

@@ -61,5 +61,5 @@ pass:
   pois_detected: all
   geolocation_error_m: 3.5
   reports_at_gcs: all
-  live_report_latency_s: 10.0 # a find made while in GCS contact reaches the GCS within 10 s
+  connected_report_latency_s: 10.0
   disturbances_handled: if_any # every console injection handled; a clean run passes too

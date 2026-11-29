@@ -1,35 +1,4 @@
-"""Where to put relays, and when to ferry instead - the geometry behind the GCS's decision.
-
-The organisers fix a 100 m radio range (Q13). The distance from the ground station
-to a survey site determines the number of relay positions needed for a live chain.
-GC1 funds a full chain for the northeast target and a smaller chain for routine survey.
-The policy in `decide` has three modes.
-
-  LIVE    the chain to the PoI fits in the relays the fleet can spare. Relays take their
-          anchor points before the surveyor leaves coverage, and the report is delivered
-          within the organisers' 10 s (Q23).
-
-  FERRY   it does not fit. The relays still go as far out as the fleet allows - that is
-          the "partial" part - the surveyor flies on alone and buffers its reports, and
-          when it is done it flies to the `handoff` point: the nearest point to it that is
-          inside the chain tip's radio range. From there the report multi-hops home. The
-          surveyor gives up a short round trip, not its place in the sweep.
-
-  BLIND   not even one relay is available: classic store-and-forward, the report arrives
-          when the surveyor is back in the GCS's own range.
-
-Anchor spacing comes from the channel model rather than from a guess: a hop is
-`range_for_pdr(min_planned_pdr) * spacing_safety` long, so every planned hop predicts at
-least `min_planned_pdr`. The first hop is shortened for the climb from the ground antenna
-to the relay height, because that slant eats into the same budget. Relays fly
-`relay_alt_m` above ground, one flight level clear of the surveyors, so a relay holding
-station can never be the reason a separation minimum is broken.
-
-Ported from the Stage 1 simulator's swarm/relay_selector.py: the straight-chain spacing,
-the dog-leg detour when a straight chain is blocked, and the cost function that picks who
-flies each anchor (travel time, battery, and stickiness so a relay already on station is
-not swapped out for a marginal gain).
-"""
+"""Plan live relay anchors under the channel, airspace and fleet limits."""
 from __future__ import annotations
 
 import math
@@ -37,7 +6,7 @@ from dataclasses import dataclass
 
 from .radio_model import RadioParams, predict_pdr, range_for_pdr
 
-LIVE, FERRY, BLIND = "LIVE", "FERRY", "BLIND"
+LIVE, UNREACHABLE = "LIVE", "UNREACHABLE"
 
 
 @dataclass(frozen=True)
@@ -48,13 +17,12 @@ class RelayParams:
     reposition_threshold_m: float = 25.0  # closer than this counts as "already there"
     min_battery_pct: float = 35.0         # a UAV below this is not asked to relay
     stickiness_s: float = 30.0            # bonus for keeping the relay already on station
-    handoff_margin: float = 0.85          # rendezvous at this fraction of the hop range
     max_chain: int = 8                    # refuse to plan an absurd chain
 
     def __post_init__(self) -> None:
         if not 0.5 <= self.min_planned_pdr < 1.0 or not 0.0 < self.spacing_safety <= 1.0:
             raise ValueError("invalid relay parameters")
-        if not 0.0 < self.handoff_margin <= 1.0 or self.max_chain < 1:
+        if self.max_chain < 1:
             raise ValueError("invalid relay parameters")
 
 
@@ -64,11 +32,10 @@ class Chain:
     target_id: str
     target: tuple                     # (x, y, z) of the surveyor's work
     points: list[tuple]              # relay anchor points, GCS end first
-    mode: str                        # LIVE | FERRY | BLIND
+    mode: str                        # LIVE | UNREACHABLE
     needed: int                      # relays a full live chain would take
     budget: int                      # relays the fleet could spare
     tip: tuple | None = None         # outermost anchor actually planned
-    handoff: tuple | None = None     # where a ferrying surveyor delivers (None if LIVE)
 
     @property
     def relays(self) -> int:
@@ -79,7 +46,7 @@ class Chain:
             return None if p is None else [round(float(v), 1) for v in p]
         return {"target": self.target_id, "mode": self.mode, "needed": self.needed,
                 "budget": self.budget, "points": [r(p) for p in self.points],
-                "tip": r(self.tip), "handoff": r(self.handoff)}
+                "tip": r(self.tip)}
 
 
 class RelayPlanner:
@@ -116,7 +83,8 @@ class RelayPlanner:
                  round(a[1] + uy * scale * (first + i * self.hop_m), 1), alt) for i in range(n)]
 
     def _hop_ok(self, a, b, gcs_link: bool) -> bool:
-        return predict_pdr(self.radio, a, b, gcs_link=gcs_link, world_map=self.map) >= self.p.min_planned_pdr
+        return (math.dist(a, b) <= self.radio.max_range_m - 6.0
+                and predict_pdr(self.radio, a, b, gcs_link=gcs_link, world_map=self.map) >= self.p.min_planned_pdr)
 
     def _point_ok(self, p) -> bool:
         if self.map is None:
@@ -131,12 +99,18 @@ class RelayPlanner:
 
     def chain_points(self, gcs, target) -> list[tuple]:
         """Relay anchors for a live link GCS -> target; a dog-leg if the straight line fails."""
+        if self._validate(gcs, [], target):
+            return []
         points = self._straight(gcs, target)
         if self._validate(gcs, points, target):
             return points
         d = math.dist(gcs[:2], target[:2])
         if d < 1.0:
             return []
+        if not points:
+            midpoint = ((gcs[0] + target[0]) / 2, (gcs[1] + target[1]) / 2, self.p.relay_alt_m)
+            if self._validate(gcs, [midpoint], target):
+                return [midpoint]
         base = math.atan2(target[1] - gcs[1], target[0] - gcs[0])
         best = None
         for deg in (20, 35, 50):
@@ -153,62 +127,15 @@ class RelayPlanner:
     def relays_needed(self, gcs, target) -> int:
         return len(self.chain_points(gcs, target))
 
-    def handoff_point(self, from_pos, node_pos) -> tuple:
-        """The nearest point to `from_pos` that is inside `node_pos`'s radio range.
-
-        This is what "come back into communication range of the nearest UAV" means
-        numerically: stay on the line towards that node and stop as soon as the hop is
-        short enough to carry the data, at the ferrying UAV's own flight level.
-        """
-        reach = range_for_pdr(self.radio, self.p.min_planned_pdr) * self.p.handoff_margin
-        alt = float(from_pos[2]) if len(from_pos) > 2 else self.p.relay_alt_m
-        dz = abs(alt - float(node_pos[2]))
-        flat = math.sqrt(max(reach ** 2 - dz ** 2, 1.0))
-        d = math.dist(from_pos[:2], node_pos[:2])
-        if d <= flat:
-            return (round(float(from_pos[0]), 1), round(float(from_pos[1]), 1), round(alt, 1))
-        t = (d - flat) / d
-        return (round(from_pos[0] + t * (node_pos[0] - from_pos[0]), 1),
-                round(from_pos[1] + t * (node_pos[1] - from_pos[1]), 1), round(alt, 1))
-
-    def safe_handoff_point(self, from_pos, node_pos, gcs_link: bool = False,
-                           clearance_m: float = 8.0, step_m: float = 4.0) -> tuple:
-        """`handoff_point`, checked against the map: free airspace AND a predicted link.
-
-        Walking from `from_pos` towards `node_pos`, the first point that is clear of every
-        obstacle at the flying UAV's height and whose hop to the node predicts at least
-        `min_planned_pdr` with the map's shadowing. A point inside a building, or behind one,
-        is not a place a report can be handed over from. Ends at the node itself.
-        """
-        alt = float(from_pos[2]) if len(from_pos) > 2 else self.p.relay_alt_m
-        start = self.handoff_point(from_pos, node_pos)
-        d = math.dist(start[:2], node_pos[:2])
-        n = max(1, int(d / step_m))
-        for i in range(n + 1):
-            f = i / n
-            p = (round(start[0] + f * (node_pos[0] - start[0]), 1),
-                 round(start[1] + f * (node_pos[1] - start[1]), 1), round(alt, 1))
-            if self.map is not None and not (self.map.inside_fence(p[0], p[1], p[2])
-                                             and self.map.free_at(p[0], p[1], p[2], clearance_m)):
-                continue
-            if predict_pdr(self.radio, p, node_pos, gcs_link=gcs_link, world_map=self.map) >= self.p.min_planned_pdr:
-                return p
-        return (round(float(node_pos[0]), 1), round(float(node_pos[1]), 1), round(alt, 1))
-
-    # ------------------------------------------------------------------ policy
     def decide(self, target_id: str, gcs, target, budget: int) -> Chain:
-        """Live chain, partial ferry or blind store-and-forward for one target."""
+        """Return only a complete, validated chain. Infeasible targets must wait."""
         full = self.chain_points(gcs, target)
         needed = len(full)
         budget = max(0, int(budget))
-        if needed <= budget:
+        if needed <= budget and self._point_ok(target) and self._validate(gcs, full, target):
             return Chain(target_id, tuple(target), full, LIVE, needed, budget,
                          tip=full[-1] if full else tuple(gcs))
-        points = full[:budget]
-        tip = points[-1] if points else tuple(gcs)
-        mode = FERRY if points else BLIND
-        return Chain(target_id, tuple(target), points, mode, needed, budget, tip=tip,
-                     handoff=self.handoff_point(target, tip))
+        return Chain(target_id, tuple(target), [], UNREACHABLE, needed, budget)
 
     def assign(self, chain: Chain, candidates: list[dict], speed_mps: float = 10.0,
                keep_low_battery: bool = False) -> dict[str, tuple]:

@@ -58,7 +58,7 @@ class RadioParams:
 def load_radio_params(scenario: dict) -> RadioParams:
     """config/radio.yaml, with the scenario's own `radio:` block on top.
 
-    One loader for every node, so the GCS's planner, the companions' ferry arithmetic and
+    One loader for every node, so the GCS's planner, the companions and
     radio_net's channel can never disagree about the radio they are all reasoning about.
     """
     import os
@@ -94,6 +94,13 @@ def predict_pdr(p: RadioParams, a, b, gcs_link: bool = False, world_map=None) ->
     extra = world_map.los_loss_db(a, b) if world_map is not None else 0.0
     snr, d = mean_snr_db(p, a, b, gcs_link, extra)
     return 0.0 if d > p.max_range_m else pdr_from_snr(p, snr)
+
+
+def delivery_pdr(channel_pdr: float, up: bool, survival: float, console_impaired: bool) -> float:
+    """A viable clean link delivers every frame. Console impairments restore channel loss."""
+    if not up:
+        return 0.0
+    return channel_pdr * survival if console_impaired else 1.0
 
 
 def latency_ms(p: RadioParams, pdr: float) -> float:

@@ -18,12 +18,12 @@
 #
 # T10 sits at the northeast limit of the 15 m PoI inset, 1207 m from the mast.
 # The planned live link uses 13 relays and one surveyor. Survey height is 35 m
-# and the relay stations are at 55 m.
+# and the relay stations are at 60 m.
 level: 5
 name: gc1_forest_search
 description: >
-  Fourteen UAVs cover the northeast PoI with a live relay chain, then search the
-  1000 m x 1000 m forest for nine seed-generated PoIs. The evaluator can inject
+  Fourteen UAVs establish a live connection to the northeast PoI, then search the
+  1000 m x 1000 m forest within the available relay coverage. The evaluator can inject
   disturbances from the control console.
 map: forest_rescue
 world: uavx_forest
@@ -76,11 +76,6 @@ companion:
   obstacle_clearance_m: 8.0
   separation_m: 25.0
   sweep_overlap: 0.3
-  sweep_arrival_m: 8.0
-  relay_hold_radius_m: 3.0
-  ferry_after_s: 45.0          # a report older than this earns a round trip to the chain
-  ferry_deliver_s: 25.0
-  lost_link_rth_s: 600.0       # out of contact is normal out there, not a reason to go home
   battery:
     endurance_min: 20.0        # Q7; Q8: change this one number and every decision adapts
     critical_pct: 20.0
@@ -99,11 +94,10 @@ routing:                       # ETX distance-vector (routing.py)
 
 relay:                         # relay anchor geometry (relay_plan.py)
   max_chain: 14                # planning limit for the larger map; max_relays caps the fleet assignment
-  relay_alt_m: 55.0
+  relay_alt_m: 60.0
   min_planned_pdr: 0.85
   spacing_safety: 0.9
   min_battery_pct: 35.0
-  handoff_margin: 0.85
 
 gcs_logic:
   speed_mps: 10.0
@@ -111,18 +105,14 @@ gcs_logic:
   sectors: 9                   # 3 x 3 grid, sized for the 20-minute battery and return reserve
   survey_alt_m: 35.0
   sweep_overlap: 0.3
-  base_relays: 1               # quiet sweeping: one UAV holds the chain into the forest
   max_relays: 13
-  min_surveyors: 1
-  escort_priority: 4
-  stage_escorts: true          # stand up the chain before sending the surveyor
   match_radius_m: 25.0
-  fail_timeout_s: 10.0
-  lost_timeout_s: 150.0        # most of the area is out of range: be slow to write a UAV off
+  fail_timeout_s: 8.0
+  lost_timeout_s: 45.0        # leave time for a temporary console outage to clear
   min_battery_pct: 30.0
   poi_window_s: 760.0
   mission_time_s: 1500.0
-  replan_interval_s: 10.0
+  replan_interval_s: 1.0
 
 # The fixed PoI is at (+485 east, +485 north) in world ENU metres. The surveyor
 # starts from the approximate field report and finds the true position by camera.
@@ -166,8 +156,7 @@ pass:
   pois_completed: all
   geolocation_error_m: 4.0
   reports_at_gcs: all
-  live_report_latency_s: 10.0  # Q23, where a live link existed at the moment of detection
-  ferry_delivered: true        # routine surveyors still ferry when beyond the chain
+  connected_report_latency_s: 10.0  # Q23, measured end to end over the live mesh
   multi_hop_reports_min: 1     # at least one report came home through another UAV
   relays_on_station_min: 1
   max_report_hops: 13         # the report log counts forwards only

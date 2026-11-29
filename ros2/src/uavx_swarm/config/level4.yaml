@@ -6,7 +6,7 @@
 #   a short radio outage            -> GCS must NOT declare the UAV lost
 #   a new emergency PoI             -> allocated at the head of a queue
 #   kill a UAV (it falls)           -> GCS detects the silence and re-allocates its PoIs
-# P3 is 150 m out (beyond the 100 m range): store-and-forward, as in Level 3.
+# P3 needs the second UAV to relay traffic before the survey starts.
 level: 4
 name: two_uavs_communication
 description: >
@@ -29,7 +29,10 @@ mission:
   mode: gcs
 companion:
   survey_s: 15.0
+relay:
+  relay_alt_m: 50.0
 gcs_logic:
+  max_relays: 1
   fail_timeout_s: 10.0        # silence (in good coverage) before a UAV is declared lost
   poi_window_s: 300.0         # console-dropped PoIs are accepted until mission t = 300 s
 pois:
@@ -44,6 +47,5 @@ pass:
   min_separation_m: 20.0
   pois_completed: all
   reports_at_gcs: all
-  report_latency_s: 10.0
-  ferry_pois: [P3]
-  status_pdr_min: 0.5
+  connected_report_latency_s: 10.0
+  disturbances_handled: if_any

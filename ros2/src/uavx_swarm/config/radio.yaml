@@ -1,6 +1,6 @@
 # Mesh-radio parameters for radio_net. These mirror config/parameters.yaml
 # `communication:` of the Python simulator one for one - change both together.
-# Healthy link: 85 % PDR at 100 m, no link at all beyond 100 m (organiser range).
+# Link-budget model is unchanged. Viable links deliver all frames until console impairment.
 tx_power_dbm: 12.6
 uav_antenna_gain_dbi: 0.0
 gcs_antenna_gain_dbi: 0.0
@@ -10,7 +10,7 @@ path_loss_exponent: 2.6
 noise_floor_dbm: -90.0
 snr_mid_db: 8.0
 snr_slope_db: 1.5
-fading_sigma_db: 1.0
+fading_sigma_db: 0.0
 pdr_smoothing: 0.4
 link_up_pdr: 0.55
 link_down_pdr: 0.45

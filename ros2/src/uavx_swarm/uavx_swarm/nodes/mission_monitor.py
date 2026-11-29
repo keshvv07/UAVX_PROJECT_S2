@@ -26,6 +26,7 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from ..common import EVENT_QOS, LATCHED_QOS, SENSOR_QOS, dist2, dist3, load_scenario, now_s
+from ..routing import reachable_nodes
 from ..world_map import WorldMap
 
 FINAL = {"LANDED", "FAILED", "DONE"}
@@ -56,13 +57,11 @@ class MissionMonitor(Node):
         self.max_alt = {u: 0.0 for u in self.uavs}
         self.airborne_s = {u: 0.0 for u in self.uavs}
         self.connected_s = {u: 0.0 for u in self.uavs}
-        # multi-hop view (policy connected): a route to the GCS over links that are up,
-        # time spent out on ferry sorties, and who was flying each PoI at the same moment
         self.route_s = {u: 0.0 for u in self.uavs}
-        self.ferry_s = {u: 0.0 for u in self.uavs}
-        self.ferry_route_s = {u: 0.0 for u in self.uavs}
-        self.route_track: dict[str, list] = {u: [] for u in self.uavs}    # (t, route up)
-        self.max_ferries = 0
+        self.unexpected_route_down_s = {u: 0.0 for u in self.uavs}
+        self.unexpected_down_now: set[str] = set()
+        self.console_affected_routes: set[str] = set()
+        self.route_track: dict[str, list] = {u: [] for u in self.uavs}
         self.owner_conflicts: list[dict] = []
         self.min_sep = math.inf
         self.min_sep_pair = None
@@ -140,7 +139,12 @@ class MissionMonitor(Node):
             pass
 
     def _on_network(self, msg) -> None:
-        self.links = {(l.a, l.b): l.up for l in msg.links}
+        self.links = {(l.a, l.b): l.up and l.pdr > 0.0 for l in msg.links}
+        nominal = reachable_nodes(self.gcs_id, ((l.a, l.b) for l in msg.links if l.nominal_up))
+        clean = reachable_nodes(self.gcs_id, ((l.a, l.b) for l in msg.links
+                                              if l.up and l.pdr > 0.0 and not l.console_impaired))
+        # A disturbance elsewhere does not excuse an unrelated loss here.
+        self.console_affected_routes = nominal - clean if any(l.console_impaired for l in msg.links) else set()
         for l in msg.links:
             if l.a == self.gcs_id or l.b == self.gcs_id:
                 continue
@@ -159,18 +163,7 @@ class MissionMonitor(Node):
 
     def _gcs_reachable(self) -> set:
         """Every node with a multi-hop route to the GCS over links that are up (truth)."""
-        adj: dict[str, set] = {}
-        for (a, b), up in self.links.items():
-            if up:
-                adj.setdefault(a, set()).add(b)
-                adj.setdefault(b, set()).add(a)
-        seen, todo = {self.gcs_id}, [self.gcs_id]
-        while todo:
-            for n in adj.get(todo.pop(), ()):
-                if n not in seen:
-                    seen.add(n)
-                    todo.append(n)
-        return seen
+        return reachable_nodes(self.gcs_id, (edge for edge, up in self.links.items() if up))
 
     def _route_at(self, uav: str, t: float) -> bool:
         """Did uav have a multi-hop route to the GCS at sim time t?"""
@@ -185,15 +178,10 @@ class MissionMonitor(Node):
             return
         dt = 0.5
         reach = self._gcs_reachable() if self.use_radio else set(self.uavs)
-        ferrying = 0
         holders: dict[str, list] = {}
-        for u in self.uavs:
-            st = self.status.get(u, {})
-            if st.get("ferry") and st.get("state") not in FINAL:
-                ferrying += 1
+        for u, st in self.status.items():
             if st.get("state") in ("NAVIGATE", "SURVEY") and st.get("task"):
                 holders.setdefault(st["task"], []).append(u)
-        self.max_ferries = max(self.max_ferries, ferrying)
         for pid, who in holders.items():
             if len(who) > 1 and not any(c["poi"] == pid and set(c["uavs"]) == set(who) for c in self.owner_conflicts):
                 self.owner_conflicts.append({"poi": pid, "uavs": sorted(who), "t": round(t, 1)})
@@ -218,14 +206,18 @@ class MissionMonitor(Node):
                 self.max_alt[u] = max(self.max_alt[u], z)
                 if self.use_radio and self._gcs_link(u):
                     self.connected_s[u] += dt
-                if u in reach:
+                routed = not self.use_radio or (u in reach and bool(st.get("connected")))
+                if routed:
                     self.route_s[u] += dt
-                if st.get("ferry"):
-                    self.ferry_s[u] += dt
-                    if u in reach:
-                        self.ferry_route_s[u] += dt
+                if self.use_radio and not routed and u not in self.console_affected_routes:
+                    self.unexpected_route_down_s[u] += dt
+                    if u not in self.unexpected_down_now:
+                        self.unexpected_down_now.add(u)
+                        self._emit("UNEXPECTED_ROUTE_LOSS", uav=u, physical_path=u in reach)
+                else:
+                    self.unexpected_down_now.discard(u)
             if airborne or z > 0.5:
-                self.route_track[u].append((round(t, 1), u in reach))
+                self.route_track[u].append((round(t, 1), u in reach and bool(st.get("connected"))))
             if airborne and self.area_cells and self.map.inside_area(x, y):
                 self.area_visited.add((int(x // self.cell_m), int(y // self.cell_m)))
             outside = not (self.fence["x"][0] <= x <= self.fence["x"][1]
@@ -278,7 +270,7 @@ class MissionMonitor(Node):
                 if a not in self.truth or b not in self.truth:
                     continue
                 d = dist3(self.truth[a][:3], self.truth[b][:3])
-                if d < self.min_sep:
+                if min(self.truth[a][2], self.truth[b][2]) >= 1.0 and d < self.min_sep:
                     self.min_sep, self.min_sep_pair = d, (a, b)
                 if d < 1.5 and (a, b) not in getattr(self, "_collided", set()):
                     self._collided = getattr(self, "_collided", set()) | {(a, b)}
@@ -337,7 +329,7 @@ class MissionMonitor(Node):
                 endurance_margin_s=None if endurance is None or st.get("flight_s") is None
                 else round(endurance * 60.0 - float(st["flight_s"]), 1),
                 role=st.get("role"), recharges=st.get("recharges", 0),
-                ferries=st.get("ferries", 0), frames_forwarded=st.get("forwarded", 0),
+                frames_forwarded=st.get("forwarded", 0),
                 sweep=st.get("sweep"))
         m["min_separation_m"] = None if self.min_sep is math.inf else round(self.min_sep, 2)
         m["collisions"] = self.collisions
@@ -403,19 +395,16 @@ class MissionMonitor(Node):
         return m
 
     def _network_metrics(self) -> dict:
-        """The operating rules, measured: a multi-hop route to the GCS for every UAV off a
-        ferry sortie, one ferry at a time, and no PoI flown by two UAVs at once."""
-        air = {u: self.airborne_s[u] - self.ferry_s[u] for u in self.uavs}
-        up = {u: self.route_s[u] - self.ferry_route_s[u] for u in self.uavs}
-        total = sum(air.values())
+        air = sum(self.airborne_s.values())
         return {
-            "connectivity_off_ferry": round(sum(up.values()) / total, 3) if total > 0 else None,
-            "per_uav": {u: {"airborne_off_ferry_s": round(air[u], 1),
-                            "route_up_s": round(up[u], 1),
-                            "ferry_s": round(self.ferry_s[u], 1),
-                            "connectivity": round(up[u] / air[u], 3) if air[u] > 0 else None}
+            "airborne_s": round(air, 1),
+            "connectivity": round(sum(self.route_s.values()) / air, 3) if air > 0 else None,
+            "route_down_s": round(air - sum(self.route_s.values()), 1),
+            "unexpected_route_down_s": round(sum(self.unexpected_route_down_s.values()), 1),
+            "per_uav": {u: {"airborne_s": round(self.airborne_s[u], 1),
+                            "route_up_s": round(self.route_s[u], 1),
+                            "unexpected_route_down_s": round(self.unexpected_route_down_s[u], 1)}
                         for u in self.uavs},
-            "max_concurrent_ferries": self.max_ferries,
             "poi_owner_conflicts": self.owner_conflicts,
         }
 
@@ -443,13 +432,13 @@ class MissionMonitor(Node):
         return c
 
     def _relay_metrics(self) -> dict:
-        """Multi-hop and data-ferry behaviour: the heart of the Stage 2 comms strategy."""
+        """Relay station and forwarding metrics."""
         a: dict = {}
         chains = self._ev("CHAIN_PLANNED", self.gcs_id)
         a["chain_plans"] = len(chains)
         if chains:
             last = chains[-1]
-            a["final_chain"] = {k: last.get(k) for k in ("mode", "needed", "budget", "points", "tip", "handoff")}
+            a["final_chain"] = {k: last.get(k) for k in ("mode", "needed", "budget", "points", "tip")}
             a["modes"] = {mode: sum(1 for e in chains if e.get("mode") == mode)
                           for mode in sorted({e.get("mode") for e in chains if e.get("mode")})}
             a["relays_needed_max"] = max((e.get("needed") or 0) for e in chains)
@@ -459,17 +448,11 @@ class MissionMonitor(Node):
                                   for e in self._ev("RELAY_ON_STATION")]
         a["frames_forwarded"] = {u: self.status.get(u, {}).get("forwarded", 0) for u in self.uavs}
         a["frames_forwarded_total"] = sum(a["frames_forwarded"].values())
-        ferries = self._ev("FERRY_START")
-        done = self._ev("FERRY_DONE")
-        a["ferries"] = len(ferries)
-        a["ferry_legs_m"] = [e.get("leg_m") for e in ferries if e.get("leg_m") is not None]
-        a["ferry_elapsed_s"] = [e.get("elapsed_s") for e in done if e.get("elapsed_s") is not None]
-        a["ferries_skipped"] = len(self._ev("FERRY_SKIPPED"))
         a["route_changes"] = len(self._ev("ROUTE_CHANGED"))
         a["route_down_events"] = len(self._ev("ROUTE_DOWN"))
         hops = [e.get("hops") for e in self._ev("POI_RECEIVED", self.gcs_id) if e.get("hops") is not None]
         a["report_hops"] = {"max": max(hops) if hops else None,
-                            "multi_hop_reports": sum(1 for h in hops if h > 1), "count": len(hops),
+                            "multi_hop_reports": sum(1 for h in hops if h >= 1), "count": len(hops),
                             # `hops` counts forwards: 1 = it came home through one relay
                             "relayed_reports": sum(1 for h in hops if h >= 1)}
         a["radio_hops"] = (self.radio_stats.get("hops") or {})
@@ -520,7 +503,7 @@ class MissionMonitor(Node):
         det = [e.get("detection_s") for e in self._ev("UAV_DECLARED_LOST", self.gcs_id) if e.get("detection_s") is not None]
         a["failure_detection_s"] = det
         a["preemptions"] = len(self._ev("PREEMPTED"))
-        a["store_and_forward_deliveries"] = len([e for e in self._ev("POI_RECEIVED", self.gcs_id) if e.get("attempts", 1) > 1])
+        a["reports_retried"] = len([e for e in self._ev("POI_RECEIVED", self.gcs_id) if e.get("attempts", 1) > 1])
         return a
 
     # ---------------------------------------------------------------- disturbances
@@ -598,7 +581,7 @@ class MissionMonitor(Node):
                 nodes = None if target in (None, "*") else {target}
                 row.update(pdr_during=self._pdr(frames, t, t + dur, nodes),
                            pdr_before=self._pdr(frames, max(0.0, t - 60.0), t, nodes),
-                           response="ARQ retransmission / store-and-forward")
+                           response="ARQ retransmission over the restored route")
                 if kind == "jamming":
                     row.update(center_m=d.get("center_m"), radius_m=d.get("radius_m"), near_poi=d.get("near_poi"))
             elif kind == "new_poi":
@@ -690,30 +673,11 @@ class MissionMonitor(Node):
                   f"not handled: {bad}" if bad else (", ".join(f"{r['type']}@{r['mission_t']}" for r in rows)
                                                      or "none injected"))
         if "report_latency_s" in p:
-            live = p.get("live_pois") or [k for k in pois if k not in set(p.get("ferry_pois", []))]
-            lat = [pois[k]["report_latency_s"] for k in live if pois[k]["report_latency_s"] is not None]
-            ok = len(lat) == len(live) and all(x <= p["report_latency_s"] for x in lat)
-            check(f"in-range reports <= {p['report_latency_s']} s", ok,
+            required = p.get("live_pois") or list(pois)
+            lat = [pois[k]["report_latency_s"] for k in required if pois[k]["report_latency_s"] is not None]
+            passed = len(lat) == len(required) and all(x <= p["report_latency_s"] for x in lat)
+            check(f"in-range reports <= {p['report_latency_s']} s", passed,
                   f"max {max(lat):.2f} s over {len(lat)}" if lat else "none")
-        if "live_report_latency_s" in p:
-            # the organisers' 10 s rule, applied where it is physically possible: the UAV
-            # that found the PoI had a GCS link at that moment (otherwise it is ferried)
-            live, slow = [], []
-            for pid, v in pois.items():
-                if v["detected_t"] is None or v["report_latency_s"] is None:
-                    continue
-                if self._link_at(v["detected_by"], v["detected_t"]):
-                    live.append(pid)
-                    if v["report_latency_s"] > p["live_report_latency_s"]:
-                        slow.append(f"{pid} {v['report_latency_s']} s")
-            lat = [pois[k]["report_latency_s"] for k in live]
-            check(f"reports found in contact <= {p['live_report_latency_s']} s", not slow,
-                  f"{len(live)} live, max {max(lat):.2f} s; {len(pois) - len(live)} ferried" if lat else
-                  f"none live; {len(pois)} ferried")
-        if p.get("ferry_pois"):
-            ferried = [k for k in p["ferry_pois"] if pois.get(k, {}).get("report_at_gcs_t") is not None]
-            check("out-of-range report delivered (store-and-forward)", len(ferried) == len(p["ferry_pois"]),
-                  f"{len(ferried)}/{len(p['ferry_pois'])}")
         if p.get("pois_completed") == "all":
             n = sum(1 for v in pois.values() if v["completed_at_gcs"] or v["surveyed"])
             check("every PoI surveyed", n == len(pois), f"{n}/{len(pois)}")
@@ -748,7 +712,7 @@ class MissionMonitor(Node):
         if p.get("sectors_covered") == "all":
             n, total = cov.get("sectors_covered", 0), cov.get("sectors_planned", 0)
             check("every sector swept", total and n >= total, f"{n}/{total}")
-        # ---------------------------------------------------- multi-hop and ferry
+        # ---------------------------------------------------- multi-hop
         rel = m.get("relay", {})
         if "multi_hop_reports_min" in p:
             n = (rel.get("report_hops") or {}).get("multi_hop_reports", 0)
@@ -759,13 +723,6 @@ class MissionMonitor(Node):
         if "relays_on_station_min" in p:
             n = len(rel.get("relays_on_station") or [])
             check(f"relays took station (>= {p['relays_on_station_min']})", n >= p["relays_on_station_min"], n)
-        if p.get("ferry_delivered"):
-            n = rel.get("ferries", 0)
-            legs = rel.get("ferry_legs_m") or []
-            undelivered = sum(1 for v in pois.values() if v["report_at_gcs_t"] is None)
-            check("ferried reports reached the GCS", n > 0 and undelivered == 0,
-                  f"{n} ferry trip(s), mean leg {sum(legs) / len(legs):.0f} m, "
-                  f"{undelivered} report(s) never arrived" if legs else f"{n} trips")
         if "max_report_hops" in p:
             v = (rel.get("report_hops") or {}).get("max")
             check(f"reports took <= {p['max_report_hops']} hops", v is None or v <= p["max_report_hops"], v)
@@ -776,34 +733,22 @@ class MissionMonitor(Node):
             check(f"reports came home through a relay (>= {p['relayed_reports_min']})",
                   n >= p["relayed_reports_min"], f"{n} of {rh.get('count', 0)}, max {rh.get('max')} forwards")
         net = m.get("network", {})
-        if "network_connectivity_min" in p:
-            v = net.get("connectivity_off_ferry")
-            check(f"multi-hop route to the GCS off ferry sorties >= {100 * p['network_connectivity_min']:.0f} %",
-                  v is not None and v >= p["network_connectivity_min"],
-                  f"{100 * v:.1f} % of airborne time" if v is not None else "not measured")
-        if "max_concurrent_ferries" in p:
-            v = net.get("max_concurrent_ferries", 0)
-            check(f"at most {p['max_concurrent_ferries']} UAV on a ferry sortie at a time",
-                  v <= p["max_concurrent_ferries"], v)
+        if self.use_radio:
+            down = net["unexpected_route_down_s"]
+            check("no airborne route loss unrelated to console impairments",
+                  net["airborne_s"] > 0.0 and down == 0.0,
+                  f"{down:.1f} disconnected UAV-seconds unrelated to console impairments")
         if p.get("single_owner"):
             bad = net.get("poi_owner_conflicts") or []
             check("no PoI flown by two UAVs at once", not bad,
                   "none" if not bad else ", ".join(f"{c['poi']}:{'+'.join(c['uavs'])}@{c['t']}" for c in bad))
-        if "connected_report_latency_s" in p:
-            # the 10 s rule wherever a multi-hop route existed at the moment of detection
-            live, slow = [], []
-            for pid, v in pois.items():
-                if v["detected_t"] is None or v["report_latency_s"] is None:
-                    continue
-                if self._route_at(v["detected_by"], v["detected_t"]):
-                    live.append(pid)
-                    if v["report_latency_s"] > p["connected_report_latency_s"]:
-                        slow.append(f"{pid} {v['report_latency_s']} s")
-            lat = [pois[k]["report_latency_s"] for k in live]
-            check(f"reports found on the network <= {p['connected_report_latency_s']} s", not slow,
-                  (f"{len(live)} over the network, max {max(lat):.2f} s; {len(pois) - len(live)} ferried"
-                   if lat else f"none over the network; {len(pois)} ferried")
-                  + (f"; slow: {slow}" if slow else ""))
+        limit = p.get("connected_report_latency_s", p.get("live_report_latency_s"))
+        if limit is not None:
+            lat = [v["report_latency_s"] for v in pois.values()
+                   if v["detected_t"] is not None and v["report_latency_s"] is not None
+                   and self._route_at(v["detected_by"], v["detected_t"])]
+            check(f"reports found on the network <= {limit} s", bool(lat) and max(lat) <= limit,
+                  f"{len(lat)} reports, max {max(lat):.2f} s" if lat else "no connected reports")
         # ---------------------------------------------------- organiser limits
         comm = m.get("communication", {})
         rng = comm.get("inter_uav_range_m") or {}

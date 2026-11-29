@@ -10,3 +10,5 @@ float32 ber             # bit error rate in force on this link (0 = clean)
 float32 extra_loss_db   # obstacle, canopy and jamming attenuation on this path
 bool up                 # link usable (hysteresis: up at 0.55 PDR, down below 0.45)
 string impairment       # "", "outage", "packet_loss", "ber", "jamming", "obstructed", ...
+bool nominal_up  # predicted with the current geometry and no console impairment
+bool console_impaired  # a console impairment applies to this link

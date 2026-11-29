@@ -22,7 +22,7 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
 |---|---|---|---|
 | Q6 | Organisers specify 500 m x 500 m | **custom variant** | This checkout uses 1000 m x 1000 m. See `maps/forest_rescue.yaml` and `test_forest_map.py::test_search_area_is_1000_by_1000_on_the_origin`. |
 | Q7 | 20 minute maximum endurance | **done** | `companion.FakeBattery(endurance_min)`, `gc1.yaml` `battery.endurance_min: 20`; referee criterion `endurance_respected` |
-| Q8 | Battery parameters may vary; the algorithm must adapt | **done** | endurance is one number that every decision derives from (return-home, relay eligibility, whether a ferry trip is affordable). the control console's endurance control changes it mid-run, and the panel has a control for it |
+| Q8 | Battery parameters may vary; the algorithm must adapt | **done** | endurance is one number that every decision derives from (connected return reserve and relay eligibility). the control console's endurance control changes it mid-run, and the panel has a control for it |
 | Q9 | No minimum return reserve prescribed | **done** | `reserve_pct` is our own safety margin, not a limit we claim |
 | Q10 | Fleet size is the team's decision; a large fleet is discouraged | **custom variant** | The 1 km scenario allocates 13 relays and one surveyor for a live link to T10. `test_scenarios.py` checks the fleet, pads and route. |
 | Q11 | UAV type is the team's choice, to be justified | **done** | `uavx_quad`: an ArduPilot Iris with a nadir camera and a rangefinder - the sensors Q14 makes mandatory and nothing it cannot lift |
@@ -47,7 +47,7 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
 | Q20 | Not all are available at the start | **done** | `at_start: 3`, the rest through the first 700 s. The swarm searches rather than flying to known coordinates - `sweep` tasks, and a find while sweeping is reported as a sighting the GCS then matches |
 | Q21 | No hard detection deadline, but time counts | **done** | `POI_APPEARED` -> `POI_DETECTED` is in the event log; `since_known_s` on completion |
 | Q22 | No expiry window | **done** | nothing expires |
-| Q23 | 10 s from detection to the GCS | **done** | referee criterion `live_report_latency_s`, applied where a link existed at the moment of detection; everything else must still arrive, by relay or ferry (`ferry_delivered`) |
+| Q23 | 10 s from detection to the GCS | **done** | referee criteria `connected_report_latency_s` and `reports_at_gcs` measure delivery on the mesh |
 | Q24 | The image must be part of the timely report, not post-processed | **done** | `poi_detector` writes the snapshot before the report is sent and the report carries its path; the referee records the image against the PoI |
 
 ## 5. Communication

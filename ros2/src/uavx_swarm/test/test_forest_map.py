@@ -91,7 +91,7 @@ def test_a_hundred_metre_link_is_the_hard_limit(forest):
     assert predict_pdr(p, a, (101.0, 0.0, 35.0), world_map=forest) == 0.0
 
 
-def test_relay_count_to_the_far_corner_is_why_the_ferry_exists(forest):
+def test_distances_that_determine_relay_budget(forest):
     """The arithmetic the whole communication strategy rests on."""
     gcs = tuple(forest.gcs_antenna_m)
     assert math.dist(gcs[:2], (-500.0, 0.0)) == pytest.approx(112.0, abs=1.0)

@@ -2,8 +2,7 @@
 
     send(dst, kind, payload)                  best effort (heartbeats, status)
     send(dst, kind, payload, reliable=True)   ARQ: retransmitted every retry_s until the
-                                              destination ACKs it - store-and-forward for
-                                              free while there is no route at all
+                                              destination ACKs it, including retries after a console outage
 
 Routing. The endpoint asks a callback (`next_hop`, wired to this node's RouteTable) where
 to send a frame addressed to a node that is not a neighbour. The frame then carries
@@ -13,9 +12,8 @@ the network. Frames are forwarded on behalf of other nodes too - that is what be
 relay means at this layer - and each forward is counted so the referee can show how much
 traffic a relay actually carried.
 
-With no route at all, a reliable frame stays in the outbox and is retried; that is the
-store-and-forward fallback that gets a report home when the UAV flies back into contact,
-and `flush` sends the backlog the moment a route appears.
+Reliable frames remain in the radio outbox during an impairment. The aircraft holds
+position. The outbox is retried as soon as the route is restored.
 
 Every frame carries a per-sender sequence number (PDR accounting and neighbour ETX) and
 the sim time the ORIGINAL sender created it, so end-to-end latency measured at the
@@ -60,6 +58,7 @@ class RadioEndpoint:
         self.next_hop = next_hop or (lambda final_dst: final_dst)
         self.on_forward = on_forward
         self._seq = 0
+        self._beacon_seq = 0
         self._msg_counter = 0
         self.outbox: "OrderedDict[str, dict]" = OrderedDict()
         self._seen: "OrderedDict[tuple[str, str], float]" = OrderedDict()
@@ -101,7 +100,13 @@ class RadioEndpoint:
         pkt.src = self.id
         pkt.dst = hop
         pkt.final_dst = final_dst
-        pkt.seq = self._seq
+        # Only broadcasts are observable by every neighbour. Unicast traffic for a
+        # different recipient must not create apparent loss in the beacon sequence.
+        if final_dst == "*":
+            self._beacon_seq += 1
+            pkt.seq = self._beacon_seq
+        else:
+            pkt.seq = self._seq
         pkt.kind = kind
         pkt.msg_id = msg_id
         pkt.payload = payload if isinstance(payload, str) else dumps(payload)
