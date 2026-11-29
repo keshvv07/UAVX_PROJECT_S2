@@ -141,11 +141,11 @@ class ScenarioManager(Node):
                                         round(pos[1] + off * math.sin(ang), 1)],
                          "priority": rng.randint(int(pri[0]), int(pri[1])) if isinstance(pri, list) else int(pri),
                          "survey_s": survey_s, "appear_s": appear})
-        made.sort(key=lambda p: p["appear_s"])
         self.sc["pois"].extend(made)
+        self.sc["pois"].sort(key=lambda p: p["appear_s"])
         path = os.path.join(self.run_dir, "target_field.json")
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"seed": self.seed if seed is None else int(seed), "targets": made}, fh, indent=2)
+            json.dump({"seed": self.seed if seed is None else int(seed), "targets": self.sc["pois"]}, fh, indent=2)
         self.get_logger().info(f"target field: {len(made)} sites drawn "
                                f"({at_start} from t=0, the rest in {window[0]:.0f}-{window[1]:.0f} s) "
                                f"-> target_field.json")

@@ -4,13 +4,17 @@ import os
 
 import pytest
 
+from uavx_swarm.common import load_scenario
 from uavx_swarm.radio_model import RadioParams, predict_pdr
 from uavx_swarm.relay_plan import BLIND, FERRY, LIVE, RelayParams, RelayPlanner
 from uavx_swarm.world_map import WorldMap
 
-MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                   "..", "..", "uavx_gazebo", "maps", "forest_rescue.yaml")
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAP = os.path.join(HERE, "..", "..", "uavx_gazebo", "maps", "forest_rescue.yaml")
+GC1 = os.path.join(HERE, "..", "config", "gc1.yaml")
 SURVEY_ALT = 35.0
+FOUR_RELAY_SITE = (-250.0, 0.0, SURVEY_ALT)
+FAR_CORNER = (500.0, 500.0, SURVEY_ALT)
 
 
 @pytest.fixture(scope="module")
@@ -25,7 +29,7 @@ def gcs(forest):
 
 @pytest.fixture()
 def planner(forest, gcs):
-    p = RelayPlanner(RadioParams(), RelayParams(), forest)
+    p = RelayPlanner(RadioParams(), RelayParams(**load_scenario(GC1)["relay"]), forest)
     p.set_gcs(gcs)
     return p
 
@@ -40,7 +44,7 @@ def test_hop_spacing_comes_from_the_channel_not_a_guess(planner):
 
 def test_every_planned_hop_really_predicts_the_target_pdr(planner, gcs):
     radio = RadioParams()
-    for target in [(-250.0, 0.0, SURVEY_ALT), (0.0, 0.0, SURVEY_ALT), (120.0, -90.0, SURVEY_ALT)]:
+    for target in [(-500.0, 0.0, SURVEY_ALT), (0.0, 0.0, SURVEY_ALT), FAR_CORNER]:
         points = planner.chain_points(gcs, target)
         chain = [gcs, *points, target]
         for i in range(len(chain) - 1):
@@ -50,9 +54,9 @@ def test_every_planned_hop_really_predicts_the_target_pdr(planner, gcs):
 
 def test_the_relay_counts_that_decide_the_strategy(planner, gcs):
     """These three numbers are why a 4-5 UAV fleet ferries instead of chaining."""
-    assert planner.relays_needed(gcs, (-250.0, 0.0, SURVEY_ALT)) == 1      # near tree line
-    assert planner.relays_needed(gcs, (0.0, 0.0, SURVEY_ALT)) == 4         # area centre
-    assert planner.relays_needed(gcs, (250.0, 250.0, SURVEY_ALT)) == 7     # far corner
+    assert planner.relays_needed(gcs, (-500.0, 0.0, SURVEY_ALT)) == 1      # west-edge midpoint
+    assert planner.relays_needed(gcs, (0.0, 0.0, SURVEY_ALT)) == 6         # area centre
+    assert planner.relays_needed(gcs, FAR_CORNER) == 13
 
 
 def test_relay_anchors_sit_inside_the_fence_and_clear_of_obstacles(planner, gcs, forest):
@@ -69,7 +73,7 @@ def test_relay_height_keeps_a_separation_margin_from_the_surveyors(planner):
 
 
 def test_a_chain_that_fits_is_flown_live(planner, gcs):
-    chain = planner.decide("T1", gcs, (0.0, 0.0, SURVEY_ALT), budget=4)
+    chain = planner.decide("T1", gcs, FOUR_RELAY_SITE, budget=4)
     assert chain.mode == LIVE
     assert chain.relays == chain.needed == 4
     assert chain.handoff is None
@@ -77,9 +81,9 @@ def test_a_chain_that_fits_is_flown_live(planner, gcs):
 
 
 def test_a_chain_that_does_not_fit_becomes_a_partial_ferry(planner, gcs):
-    chain = planner.decide("T9", gcs, (250.0, 250.0, SURVEY_ALT), budget=4)
+    chain = planner.decide("T9", gcs, FAR_CORNER, budget=4)
     assert chain.mode == FERRY
-    assert chain.needed == 7 and chain.relays == 4            # as far out as the fleet allows
+    assert chain.needed == 13 and chain.relays == 4
     assert chain.handoff is not None
     # the handoff is between the target and the chain tip, and nearer the target
     d_target = math.dist(chain.handoff[:2], chain.target[:2])
@@ -89,7 +93,7 @@ def test_a_chain_that_does_not_fit_becomes_a_partial_ferry(planner, gcs):
 
 
 def test_with_no_relay_available_it_falls_back_to_store_and_forward(planner, gcs):
-    chain = planner.decide("T9", gcs, (250.0, 250.0, SURVEY_ALT), budget=0)
+    chain = planner.decide("T9", gcs, FAR_CORNER, budget=0)
     assert chain.mode == BLIND
     assert chain.relays == 0
     assert chain.handoff is not None                          # still worth flying towards home
@@ -114,10 +118,10 @@ def test_a_node_already_in_range_needs_no_trip(planner):
     assert planner.handoff_point(here, node)[:2] == pytest.approx(here[:2], abs=0.1)
 
 
-def test_assignment_fills_the_whole_chain_or_nothing(planner, gcs):
-    chain = planner.decide("T1", gcs, (0.0, 0.0, SURVEY_ALT), budget=4)
-    fleet = [{"id": f"uav{i}", "pos": (-356.0, -15.0 + 6 * i, 30.0), "batt": 100.0,
-              "relaying_at": None} for i in range(1, 5)]
+def test_assignment_fills_the_whole_chain_or_nothing(planner, gcs, forest):
+    chain = planner.decide("T1", gcs, FOUR_RELAY_SITE, budget=4)
+    fleet = [{"id": f"uav{i}", "pos": (*pad, 30.0), "batt": 100.0, "relaying_at": None}
+             for i, pad in enumerate(forest.pads[:4], 1)]
     picks = planner.assign(chain, fleet)
     assert len(picks) == len(chain.points)
     assert set(picks) <= {f["id"] for f in fleet}
@@ -128,20 +132,20 @@ def test_assignment_fills_the_whole_chain_or_nothing(planner, gcs):
     assert planner.assign(chain, flat) == {}
 
 
-def test_a_relay_already_on_station_keeps_its_anchor(planner, gcs):
-    chain = planner.decide("T1", gcs, (0.0, 0.0, SURVEY_ALT), budget=4)
+def test_a_relay_already_on_station_keeps_its_anchor(planner, gcs, forest):
+    chain = planner.decide("T1", gcs, FOUR_RELAY_SITE, budget=4)
     anchor = chain.points[-1]
     sticky = {"id": "uav9", "pos": (anchor[0] + 5, anchor[1], 55.0), "batt": 60.0,
               "relaying_at": anchor}
-    others = [{"id": f"uav{i}", "pos": (-356.0, 0.0, 30.0), "batt": 100.0, "relaying_at": None}
-              for i in range(1, 4)]
+    others = [{"id": f"uav{i}", "pos": (*pad, 30.0), "batt": 100.0, "relaying_at": None}
+              for i, pad in enumerate(forest.pads[:3], 1)]
     picks = planner.assign(chain, [sticky] + others)
     assert tuple(picks["uav9"]) == tuple(anchor)
 
 
 def test_chain_serialises_for_the_task_message(planner, gcs):
-    chain = planner.decide("T9", gcs, (250.0, 250.0, SURVEY_ALT), budget=2)
+    chain = planner.decide("T9", gcs, FAR_CORNER, budget=2)
     d = chain.to_dict()
-    assert d["mode"] == FERRY and d["needed"] == 7 and len(d["points"]) == 2
+    assert d["mode"] == FERRY and d["needed"] == 13 and len(d["points"]) == 2
     assert all(isinstance(v, list) and len(v) == 3 for v in d["points"])
     assert isinstance(d["handoff"], list)

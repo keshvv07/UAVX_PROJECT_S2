@@ -48,7 +48,7 @@ re-run machine (16 cores, 128 GB, Ubuntu) is faster.
 | Part | Implementation |
 |---|---|
 | Autopilot | ArduPilot Copter (master) SITL, one instance per UAV, JSON lock-step with Gazebo |
-| Physics and sensors | Gazebo Harmonic (gz-sim 8). Two worlds: **`uavx_forest`** - the organisers' site, a 500 m x 500 m forest search area on the world origin (726 trees, perimeter posts) with the GCS apron 365 m west, 24 pads, 10 m antenna mast; and `uavx_disaster` - the Stage 1 layout, GCS at the origin, 6 pads, rubble |
+| Physics and sensors | Gazebo Harmonic (gz-sim 8). **`uavx_forest`** has a 1000 m x 1000 m forest centred on the origin, 726 trees, perimeter posts and a 24-pad GCS apron 615 m west with a 10 m mast. `uavx_disaster` uses the Stage 1 layout with the GCS at the origin, 6 pads and rubble. |
 | Drone `uavx_quad` | Iris airframe with IMU (1 kHz), GPS, barometer, magnetometer, **nadir camera** 640x480 at 5 Hz (69 deg FOV: 41 m x 31 m of ground from 30 m), **downward rangefinder** (0.02 to 120 m, 10 Hz) and a colour ID beacon |
 | Fake sensors in ROS 2 | **mesh radio** (`radio_net`), **20-minute battery** (on the companion), PoI field reports (`scenario_manager`) |
 | Autopilot link | ArduPilot's native ROS 2 interface (XRCE-DDS, one micro-ROS agent): `/ap/v<SYSID>/...` topics and services; GUIDED-mode position goals |
@@ -271,7 +271,7 @@ changes.
 ## The Grand Challenge mission (`gc1`)
 
 ```bash
-bash ros2/run_level.sh gc1                 # five UAVs, the organisers' forest; disturbances from the console
+bash ros2/run_level.sh gc1                 # 14 UAVs in the 1 km forest
 bash ros2/run_level.sh gc1 --seed 42       # replay a particular PoI field
 # then open http://localhost:8089
 bash ros2/preflight.sh gc1                 # readiness check only, starts nothing
@@ -283,10 +283,11 @@ world), that every pad is clear of obstacles, that the SITL, DDS and panel ports
 warns about CPU and memory. It stops a run in two seconds instead of three minutes in.
 `UAVX_SKIP_PREFLIGHT=1` turns it off.
 
-GC1 uses the static forest and ground station rendered by the organisers'
+GC1 scales the static forest rendered by the organisers'
 [uavsim at a09359a](https://github.com/NirmanJaiswal36/uavsim/tree/a09359a3fa62b0c887f35518f469c857443bebf5).
-The 500 m × 500 m forest includes 726 mesh trees, textured grass and boundary posts.
-The ground station sits 365 m west of the origin and has 24 pads. The matching
+The generator spreads the 726 trees and boundary posts across a 1000 m × 1000 m square.
+It doubles the width and length of each grass tile and preserves the dimensions of each tree.
+The ground station sits 615 m west of the origin and has 24 pads. The matching
 planner and radio map is `maps/forest_rescue.yaml`. GC1 continues to place its
 red camera targets during the mission. Tree meshes and textures are packaged
 locally so Gazebo can load the scenery offline.
@@ -298,30 +299,30 @@ checkout, install PyYAML, Jinja2 and jsonschema in the generator environment:
 python3 src/uavx_gazebo/tools/gen_forest_site.py --uavsim ~/src/uavsim
 ```
 
-**The mission.** Ten Points of Interest appear during the run (three at the start, the rest
-through the first 700 s), drawn the way their generator draws them - inside the area, clear
-of the trunks, 15 m apart - and written to `target_field.json`. Nobody tells the swarm where
-they are, so the surveyors *cover ground*: the area is split into four 250 m x 250 m
-quadrants and each is swept in lanes at 35 m, where the camera's 48 m footprint gives 34 m
+**The mission.** T10 spawns at (485, 485) m ENU at mission start, 15 m inside the
+northeast boundaries. The GCS receives the approximate report (481, 481) and the
+surveyor locates the marker with its camera. Nine seed-generated PoIs spawn at least
+15 m apart from each other and from T10. The run records all their true positions in
+`target_field.json`. The GCS also divides the area into nine equal sectors, about 333 m on a side.
+The surveyors sweep each in lanes at 35 m, where the camera's 48 m footprint gives 34 m
 lanes at 30 % overlap. A UAV that sees something while sweeping reports a sighting under its
 own id, and the GCS matches it to whichever PoI it announced within 25 m.
 
 ### Communication strategy
 
-Two of the organisers' numbers decide this between them: a 100 m radio range (Q13) and a
-search area whose far corner is 664 m from the ground station (Q6).
+The radio range is 100 m (Q13). The farthest permitted spawn location for a PoI is
+1,207 m from the mast with the 15 m inset.
 
 ```
-GCS mast -> near tree line       112 m     1 relay for a live link
-GCS mast -> area centre          360 m     4 relays
-GCS mast -> far corner           664 m     7 relays
+GCS mast -> west-edge midpoint   112 m     1 relay for a live link
+GCS mast -> area centre          610 m     6 relays
+GCS mast -> T10 (485, 485)       1207 m    13 relays
 ```
 
 A hop is `range_for_pdr(0.85) x 0.9` = 90 m, with a shorter first hop (80 m) for the climb
-from the 10 m ground antenna to the 55 m relay height. So a live chain to the near half of
-the area is affordable and a live chain to the far corner is not - not at five UAVs, and not
-at any fleet size Q44 would accept. Hence a **partial ferry**, which is what the GCS decides
-per target (`relay_plan.decide`):
+from the 10 m ground antenna to the 55 m relay height. The 14-UAV fleet can allocate 13
+relays and one surveyor to T10. The route allows 14 radio links including the final link
+to the GCS. The GCS selects a delivery mode for each target (`relay_plan.decide`).
 
 | Mode | When | What happens |
 |---|---|---|
@@ -329,12 +330,10 @@ per target (`relay_plan.decide`):
 | **FERRY** | it does not fit | relays go as far out as the fleet allows, the surveyor works beyond them and buffers, then flies to the **handoff point** - the nearest point to it inside the chain tip's range - and the report multi-hops home from there |
 | **BLIND** | nothing can be spared | plain store-and-forward: the report arrives when the surveyor is back in the GCS's own range |
 
-A ferry trip from the far quadrant is about 250 m each way, 50 s at 10 m/s, against a 1200 s
-battery - and it costs the surveyor a round trip, not its place in the sweep, because the
-lane index survives the detour. Quietly sweeping, one UAV holds the first anchor and four
-sweep a quadrant each. When a PoI of priority >= 4 appears, the **nearest** UAV takes it and
-the rest of the fleet becomes that UAV's chain, so an emergency is reported live rather than
-ferried; the chain is released when the focus moves on.
+The ferry distance depends on the sector and the last occupied relay point. The lane index
+survives each detour. During routine searches, one UAV holds the first relay point and
+available surveyors take sectors. For an escort such as T10, the GCS dispatches the
+surveyor once the assigned relays report that they are on station.
 
 Routing is decentralised and has to be: for most of the mission the GCS cannot reach the UAV
 that has to decide. Each node measures its neighbours from the gaps in their beacon sequence
@@ -402,7 +401,7 @@ It binds `0.0.0.0` so the page is reachable when the simulation runs in a contai
 
 Levels 3 to 5, `gc1` and `demo3d` open a second window, **UAV-X drone POV**, next to the
 control console: every UAV's own camera, live, in one grid with a `Drone N` label on each tile
-(2x2 for four UAVs, 3x2 for gc1's five). It shows the same downward survey camera `poi_detector`
+(2x2 for four UAVs, 4x4 for GC1's 14). It shows the same downward survey camera `poi_detector`
 reads (`/<uav>/camera/image`). A UAV whose feed has not started yet shows "no signal".
 
 | Key | Effect |
@@ -445,7 +444,7 @@ ros2/
                          PoiDetection
   src/uavx_gazebo/       models/uavx_quad, models/poi_marker
                          worlds/uavx_forest.sdf (the organisers' site), uavx_disaster.sdf
-                         maps/forest_rescue.yaml (their geometry), quake_town.yaml
+                         maps/forest_rescue.yaml (1 km forest), quake_town.yaml
                          tools/gen_forest_site.py (regenerates both from their uavsim)
                          config/uavx_quad.parm (ArduPilot), config/uavx_quad_bridge.yaml
   src/uavx_swarm/        config/level0..5.yaml, demo3d.yaml, gc1.yaml, radio.yaml
@@ -491,7 +490,7 @@ Grand Challenge mission on top of it:
   reports into contact and resumes the lane it left (`companion.py`)
 - area coverage: sector split, lane paths from the real camera swath, resumable progress
   (`coverage.py`, `test_coverage.py`)
-- the organisers' map and world, generated from their own coordinates
+- the 1 km map and world, generated from the organisers' scenery
   (`tools/gen_forest_site.py`, `test_forest_map.py`)
 - a bit error rate as a first-class impairment, and the documented ns-3 seam
   (`radio_model.py`, `radio_backend.py`)
@@ -505,8 +504,8 @@ Grand Challenge mission on top of it:
    no Dockerfile yet. It needs ROS 2 Humble + Gazebo Harmonic + ArduPilot SITL, the
    workspace built, a one-command entrypoint, the panel's port published, a mounted logs
    volume and headless rendering on by default.
-2. **Fly `gc1` end to end.** The geometry and the logic are checked by 114 offline tests;
-   five UAVs in the forest have not been flown yet. Expect to tune `ferry_after_s`,
+2. **Fly `gc1` end to end.** The offline tests check the forest geometry and relay plan.
+   Expect to tune `ferry_after_s`,
    `fail_timeout_s` and `lost_timeout_s` over the first few runs, and expect `gc1` to take a
    while on the development laptop - three UAVs with cameras already run at about 0.25x real
    time.

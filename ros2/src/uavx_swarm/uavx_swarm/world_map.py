@@ -14,8 +14,8 @@ organisers' forest site - a tree canopy. The same description is
   * checked by the referee (contains / distance / geofence) -> collisions, clearance, fence
 
 Frame: world ENU metres, heights above ground. Which point is the origin is the map's
-own business: `quake_town` puts it at the GCS, the organisers' `forest_rescue` puts it at
-the centre of the 500 m x 500 m search area with the GCS 365 m to the west. Nothing in
+own business: `quake_town` puts it at the GCS and `forest_rescue` puts it at
+the centre of the search area with the GCS to the west. Nothing in
 the stack assumes one or the other - positions come from the map.
 
 Tilted (collapsed) slabs are planned and attenuated as their upright bounding box of the

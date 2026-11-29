@@ -9,31 +9,29 @@ PUSHPAK Grand Challenge 2026 · Grand Challenge 1 — UAV-X: Resilient BVLOS Swa
 
 ## The problem, in two numbers
 
-The organisers fix a **100 m** inter-UAV radio range, and put a **500 m × 500 m** search area
-**365 m** from the ground station. Those two numbers decide the whole design:
+This GC1 variant expands the organisers' 500 m square to **1000 m × 1000 m**.
+The launch apron sits 100 m west of the forest edge. The **100 m** radio range gives
+the following distances and relay counts.
 
 ```
-GCS mast → near tree line       112 m     1 relay for a live link
-GCS mast → area centre          360 m     4 relays
-GCS mast → far corner           664 m     7 relays
+GCS mast → west-edge midpoint   112 m     1 relay for a live link
+GCS mast → area centre          610 m     6 relays
+GCS mast → T10 (485, 485)       1207 m    13 relays
 ```
 
-A live radio chain to the far corner is unaffordable at any fleet size the organisers would
-accept — they explicitly discourage solving coverage by adding UAVs. So this swarm uses
-**five UAVs and a partial data ferry**: four sweep a quadrant each while one holds the relay
-chain that reaches into the forest, and a surveyor working beyond the chain buffers its
-reports, flies to the nearest point inside the chain tip's range, hands them off to
-multi-hop, and goes back to the lane it left. It gives up a round trip, not its progress.
+The **14-UAV fleet** uses 13 relays and one surveyor for T10, which spawns at mission
+start in the northeast. The other nine PoIs are generated from the seed. In routine
+search, a surveyor beyond the active chain can carry its reports back into radio range
+and return to its last survey lane.
 
 ## What this simulates
 
 - **The drone** (`uavx_quad`): an ArduPilot quadcopter with IMU, GPS, barometer, magnetometer,
   a downward survey **camera** and a **rangefinder**, flown by real ArduPilot firmware over
   its ROS 2 (DDS) interface — exactly as a companion computer would on the real aircraft.
-- **The organisers' world** (`forest_rescue`): their 500 m × 500 m forest search area on the
-  world origin, 726 trees, perimeter posts every 20 m, and their ground station 365 m west
-  with a 24-pad apron and a 10 m antenna mast. Generated from the coordinates in the
-  simulation environment they shared, so the map is theirs and not an approximation of it.
+- **The forest world** (`forest_rescue`) contains 726 trees across a 1000 m × 1000 m
+  search area centred on the world origin, with perimeter posts every 40 m. The 24-pad
+  apron is 615 m west of the origin and the antenna mast is 10 m tall.
 - **The swarm**: the GCS splits the area into sectors and hands them out; each UAV plans its
   own lanes from its camera's real footprint, finds targets it was never told about,
   geolocates them, routes its reports home through whatever other UAVs can hear it, and
@@ -59,8 +57,8 @@ Full setup and prerequisites are in **[ros2/README.md](ros2/README.md)**.
 **1. Get the code**
 
 ```bash
-git clone https://github.com/haricha0425-cpu/UAV-X-Stage2_PUSHPAK.git
-cd UAV-X-Stage2_PUSHPAK/ros2
+git clone https://github.com/keshvv07/UAVX_PROJECT_S2.git
+cd UAVX_PROJECT_S2/ros2
 ```
 
 **2. Build the workspace (only once)**
@@ -108,7 +106,7 @@ flowchart TD
     L3["Level 3 : companion computer<br/>GCS tasking and reporting over the radio"]
     L4["Level 4 : two UAVs<br/>communication, a UAV failure and task re-allocation"]
     L5["Level 5 : connected relay chain<br/>reports come home live through the relay;<br/>only the far PoI is ferried, by one UAV"]
-    GC1["gc1 : the Grand Challenge mission<br/>five UAVs in the organisers' forest, area coverage,<br/>relay chains, partial ferry; disturbances from the console"]
+    GC1["gc1 : the 1 km forest mission<br/>14 UAVs, a live chain for T10, area coverage<br/>and console-controlled disturbances"]
     L0 --> L1 --> L2 --> L3 --> L4 --> L5 --> GC1
     style GC1 stroke-width:3px
 ```

@@ -1,17 +1,9 @@
 """Where to put relays, and when to ferry instead - the geometry behind the GCS's decision.
 
-The organisers fix a 100 m radio range (Q13) and a 500 m x 500 m search area 365 m from
-the ground station (Q6). Those two numbers decide the whole communication strategy, and
-this module is where that arithmetic lives:
-
-    GCS mast -> near tree line      112 m    1 relay for a live link
-    GCS mast -> centre of the area  360 m    4 relays
-    GCS mast -> far corner          664 m    7 relays
-
-With a 4-5 UAV fleet (and a fleet that large is a design choice, not a requirement -
-Q10/Q44 discourage throwing UAVs at the problem) a live chain to the near half of the area
-is affordable and a live chain to the far corner is not. So the policy is a *partial*
-ferry, which is what `decide` returns:
+The organisers fix a 100 m radio range (Q13). The distance from the ground station
+to a survey site determines the number of relay positions needed for a live chain.
+GC1 funds a full chain for the northeast target and a smaller chain for routine survey.
+The policy in `decide` has three modes.
 
   LIVE    the chain to the PoI fits in the relays the fleet can spare. Relays take their
           anchor points before the surveyor leaves coverage, and the report is delivered

@@ -69,35 +69,31 @@ world, DDS as the autopilot interface, the GCS and manual override - matches.
 
 ## Communication strategy, in numbers
 
-This is the part worth defending in the report, because two of the organisers' constraints
-decide it between them: a 100 m radio range (Q13) and a search area whose far corner is
-664 m from the ground station (Q6 plus the shared map's layout).
+GC1 uses the organisers' 100 m radio range (Q13). The farthest permitted PoI spawn,
+T10, is at (485, 485) m ENU, 1207 m from the mast.
 
 ```
-GCS mast -> near tree line       112 m     1 relay for a live link
-GCS mast -> area centre          360 m     4 relays
-GCS mast -> far corner           664 m     7 relays
+GCS mast -> west-edge midpoint   112 m     1 relay for a live link
+GCS mast -> area centre          610 m     6 relays
+GCS mast -> T10 (485, 485)       1207 m    13 relays
 ```
 
 A hop is `range_for_pdr(0.85) * 0.9` = 90 m, with a shorter first hop (80 m) because it
-also climbs from the 10 m ground antenna to the 55 m relay height. So:
+also climbs from the 10 m ground antenna to the 55 m relay height. A live chain to T10
+uses 13 relay aircraft and one surveyor. The routing limit counts 14 links and the
+referee's report metric counts 13 forwards.
 
-- a **live chain** to the near half of the area is affordable with the fleet;
-- a live chain to the far corner is not, at any fleet size that Q44 would accept;
-- therefore the policy is a **partial ferry**: the relays go as far out as the fleet can
-  spare, the surveyor works beyond them and buffers, and when a report is older than
-  `ferry_after_s` or its sweep leg ends it flies to the **handoff point** - the nearest
-  point to it inside the chain tip's range - and the report multi-hops home from there.
+When the chain is too short, the surveyor buffers its reports. Once a report is older
+than `ferry_after_s` or its sweep leg ends, it flies to a handoff point within range of
+the last relay. The report then travels home over the chain.
 
-A ferry trip from the far quadrant is about 250 m each way, 50 s at 10 m/s, against a
-1200 s battery. It costs the surveyor a round trip and not its place in the sweep, because
-the lane index is kept across the detour (`coverage.SweepPlan`).
+A ferry trip costs the surveyor time proportional to the distance from the survey lane
+to the handoff point. The lane index is kept across the detour (`coverage.SweepPlan`).
 
 Role assignment follows from the same arithmetic. Quietly sweeping, one UAV holds the first
-anchor and four sweep a quadrant each. When a PoI of priority >= `escort_priority` appears,
-the GCS gives it to the **nearest** UAV and turns the rest of the fleet into that UAV's
-chain, so an emergency is reported live rather than ferried; the chain is released when the
-focus moves on.
+anchor and the available surveyors work through nine sectors. For a PoI at or above
+`escort_priority`, the GCS waits for the assigned chain to report that it is on station
+before dispatching the surveyor.
 
 ## What each node decides, and with what information
 
@@ -136,7 +132,7 @@ world, the path planner, the radio model and the referee from drifting apart:
 
 The map also carries the geographic origin, and `load_scenario` pins the ENU frame to it.
 That is not a detail: the two maps in this repository put their origin in different places
-(`quake_town` at the GCS, `forest_rescue` at the centre of the search area, 365 m away), and
+(`quake_town` at the GCS, `forest_rescue` at the centre of the search area, 615 m east of the apron), and
 a frame that disagrees with the Gazebo world converts every position goal into a latitude
 and longitude somewhere else entirely. `test_scenarios.py` checks the map, the world file
 and the loaded frame against each other for every scenario.

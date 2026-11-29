@@ -16,9 +16,9 @@ What it decides
                (queue + travel + survey). Priority >= emergency_priority goes to the head of
                the nearest UAV's queue and pre-empts its transit.
 
-  Relays and   the organisers' 100 m range (Q13) against a search area 365 m away (Q6)
-  the ferry    means a live link to the far corner needs seven relays and a 4-5 UAV fleet
-               cannot buy that. So the GCS plans the chain it CAN afford (relay_plan.py):
+  Relays and   the organisers' 100 m range (Q13) limits how far the fleet can sustain
+  the ferry    a live link. The GCS sizes each chain using the map coordinates and the
+               number of available aircraft (relay_plan.py).
 
                  LIVE   the chain to the focus target fits: relays take their anchors
                         before the surveyor leaves coverage and the report arrives inside
@@ -64,7 +64,7 @@ from uavx_interfaces.msg import RadioPacket
 from ..common import EVENT_QOS, LATCHED_QOS, EventBus, dist2, load_scenario, now_s, spin
 from ..coverage import lane_spacing_m, partition, sweep_time_s, lanes
 from ..mission_plan import ConnectedParams, ConnectedPlanner, PoiView, UavView
-from ..radio_endpoint import RadioEndpoint, packet_age_s
+from ..radio_endpoint import DEFAULT_TTL, RadioEndpoint, packet_age_s
 from ..radio_model import load_radio_params, predict_pdr
 from ..relay_plan import RelayParams, RelayPlanner
 from ..routing import RouteParams, RouteTable
@@ -76,6 +76,7 @@ DEFAULTS = {"heartbeat_s": 1.0, "fail_timeout_s": 6.0, "lost_timeout_s": 90.0, "
             # coverage and relay policy
             "coverage": True, "sectors": 0, "survey_alt_m": 0.0, "sweep_overlap": 0.3,
             "base_relays": 1, "max_relays": 4, "min_surveyors": 1, "escort_priority": 4,
+            "stage_escorts": False,
             "match_radius_m": 25.0, "replan_interval_s": 10.0}
 UNAVAILABLE = {"RETURN", "LANDING", "LANDED", "FAILED", "DONE", "RECHARGE"}
 BUSY_STATES = {"NAVIGATE", "SURVEY", "SWEEP", "FERRY"}
@@ -95,7 +96,8 @@ class Gcs(Node):
         self.events = EventBus(self, self.id)
         self.route = RouteTable(self.id, self.id, RouteParams(**(self.sc.get("routing") or {})))
         self.radio = RadioEndpoint(self, self.id, self._on_radio, self._on_acked,
-                                   next_hop=self._next_hop, on_any=self._on_any_frame)
+                                   next_hop=self._next_hop, on_any=self._on_any_frame,
+                                   ttl=max(DEFAULT_TTL, self.route.p.max_hops))
 
         self.uavs = {}
         for u in self.sc["uavs"]:
@@ -121,6 +123,7 @@ class Gcs(Node):
         self.covered_sectors: set[str] = set()
         self.chain = None
         self.escort_of = ""
+        self.escort_dispatched = None
         self.policy = str(self.sc.get("policy") or "legacy")
         self.cplan = None
         if self.policy == "connected":
@@ -220,7 +223,7 @@ class Gcs(Node):
             u["link"] = "OK"
             self.dirty = True
         if pkt.kind == "STATUS":
-            if self.cplan is not None:
+            if self.cplan is not None or self.cfg["stage_escorts"]:
                 # the chain gate opens on a relay's own "on station": re-plan as soon as it does
                 prev = u["status"]
                 if any(prev.get(k) != payload.get(k) for k in ("state", "on_station", "task")):
@@ -488,9 +491,18 @@ class Gcs(Node):
             for uid in changed:
                 self._send_tasks(self.uavs[uid])
             return changed
-        changed = self._allocate_pois()
-        changed |= self._plan_relays()
-        changed |= self._plan_coverage()
+        staged = self.cfg["stage_escorts"]
+        # Wait for the initial announcements before handing out routine sweep work.
+        if staged and (self.t0 is None or any(u["link"] == "UNKNOWN" for u in self.uavs.values())
+                       or any(p["appear_s"] == 0.0 and p["id"] not in self.pois for p in self.sc["pois"])):
+            return set()
+        focus = self._focus()
+        target_id, _, escort = focus
+        staged_escort = staged and escort
+        changed = self._allocate_pois(only=target_id if staged_escort else None)
+        changed |= self._plan_relays(focus)
+        if not staged_escort:
+            changed |= self._plan_coverage()
         for uid in changed:
             self._send_tasks(self.uavs[uid])
         return changed
@@ -542,7 +554,7 @@ class Gcs(Node):
                 changed.add(uid)
         return changed
 
-    def _allocate_pois(self) -> set:
+    def _allocate_pois(self, only=None) -> set:
         avail = self._available()
         if not avail:
             return set()
@@ -550,6 +562,8 @@ class Gcs(Node):
         pending = sorted((p for p in self.pois.values() if p["status"] == "PENDING"),
                          key=lambda p: (-p["priority"], p["known_t"]))
         for poi in pending:
+            if only is not None and poi["id"] != only:
+                continue
             emergency = poi["priority"] >= self.cfg["emergency_priority"]
             best, best_t = None, math.inf
             for u in avail:
@@ -595,18 +609,26 @@ class Gcs(Node):
             return far.id, (c[0], c[1], self.survey_alt), False
         return "", None, False
 
-    def _plan_relays(self) -> set:
+    def _plan_relays(self, focus) -> set:
         """Decide the chain and who flies it: LIVE if the fleet can afford it, else FERRY."""
         if int(self.cfg["max_relays"]) <= 0:
             return set()
-        target_id, target, escort = self._focus()
+        target_id, target, escort = focus
         if target is None:
             return set()
         avail = self._available()
+        staged = self.cfg["stage_escorts"] and escort
+        owner = self.pois[target_id]["owner"] if staged else None
+        candidates = [{"id": u["id"], "pos": u["pos"], "batt": float(u["status"].get("batt", 100.0)),
+                       "relaying_at": u.get("relay_at")}
+                      for u in avail if u["id"] != owner
+                      and (not any(q in self.pois for q in u["queue"]) or u.get("relay_at") is not None)]
         budget = min(int(self.cfg["max_relays"]),
                      max(0, len(avail) - int(self.cfg["min_surveyors"])))
         if not escort:
             budget = min(budget, int(self.cfg["base_relays"]))
+        if staged:
+            budget = min(budget, sum(c["batt"] >= self.relay.p.min_battery_pct for c in candidates))
         chain = self.relay.decide(target_id, self.pos, target, budget)
         before = None if self.chain is None else self.chain.to_dict()
         self.chain = chain
@@ -614,12 +636,6 @@ class Gcs(Node):
         if before != chain.to_dict():
             self.events.emit("CHAIN_PLANNED", escort=escort, **chain.to_dict())
 
-        # Who flies the anchors: prefer UAVs that are not holding a PoI of their own.
-        candidates = [{"id": u["id"], "pos": u["pos"], "batt": float(u["status"].get("batt", 100.0)),
-                       "relaying_at": u.get("relay_at")}
-                      for u in avail
-                      if not [q for q in u["queue"] if q in self.pois]
-                      or u.get("relay_at") is not None]
         picks = self.relay.assign(chain, candidates, self.cfg["speed_mps"]) if chain.points else {}
         changed = set()
         for u in self.uavs.values():
@@ -630,13 +646,27 @@ class Gcs(Node):
                 u["queue"] = [q for q in u["queue"] if not q.startswith("R:")]
                 changed.add(u["id"])
                 self.events.emit("RELAY_RELEASED", uav=u["id"], reason="chain changed")
-            elif want is not None and (had is None or dist2(had, want) > self.relay.p.reposition_threshold_m):
+            elif want is not None and (had is None or dist2(had, want) > self.relay.p.reposition_threshold_m
+                                       or (staged and (had != want or f"R:{target_id}" not in u["queue"]))):
                 u["relay_at"] = want
+                prior_sector = u["sector"]
                 u["sector"] = None
-                u["queue"] = [f"R:{target_id}"] + [q for q in u["queue"] if not q.startswith("R:")]
+                u["queue"] = [f"R:{target_id}"] + [q for q in u["queue"]
+                                                  if not q.startswith("R:") and q != prior_sector]
                 changed.add(u["id"])
                 self.events.emit("RELAY_ASSIGNED", uav=u["id"], point=[round(v, 1) for v in want],
                                  serves=target_id, mode=chain.mode)
+        if not staged:
+            self.escort_dispatched = None
+        elif owner and self.escort_dispatched != (target_id, owner) and len(picks) == chain.relays:
+            # STATUS comes through the mesh, so an on-station report confirms a route home.
+            if all(self.uavs[uid]["link"] == "OK" and self.uavs[uid]["status"].get("on_station")
+                   and tuple(self.uavs[uid]["status"].get("relay_at") or ()) == anchor
+                   for uid, anchor in picks.items()):
+                self.escort_dispatched = (target_id, owner)
+                changed.add(owner)
+                self.events.emit("SURVEYOR_DISPATCHED", poi_id=target_id, uav=owner,
+                                 relays=chain.relays, mode=chain.mode)
         return changed
 
     def _plan_coverage(self) -> set:
@@ -673,8 +703,13 @@ class Gcs(Node):
                     "alt": self.survey_alt, "spacing_m": round(self.lane_spacing, 1)}
         poi = self.pois.get(pid)
         if poi is not None:
-            return {"id": pid, "kind": "survey", "pos": poi["pos"], "priority": poi["priority"],
+            if self.cfg["stage_escorts"] and pid == self.escort_of and self.escort_dispatched != (pid, u["id"]):
+                return None
+            task = {"id": pid, "kind": "survey", "pos": poi["pos"], "priority": poi["priority"],
                     "survey_s": poi["survey_s"]}
+            if self.cfg["survey_alt_m"]:
+                task["alt"] = self.survey_alt
+            return task
         return None
 
     def _send_tasks(self, u: dict) -> None:

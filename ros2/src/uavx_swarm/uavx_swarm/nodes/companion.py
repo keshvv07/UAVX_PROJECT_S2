@@ -57,7 +57,7 @@ from ..ap_client import ArduPilotClient
 from ..common import (EVENT_QOS, SENSOR_QOS, EventBus, dist2, dumps, load_scenario,
                       now_s, spin, uav_by_id)
 from ..coverage import Sector, SweepPlan, lane_spacing_m, lanes
-from ..radio_endpoint import RadioEndpoint, packet_age_s
+from ..radio_endpoint import DEFAULT_TTL, RadioEndpoint, packet_age_s
 from ..radio_model import load_radio_params
 from ..relay_plan import RelayParams, RelayPlanner
 from ..routing import RouteParams, RouteTable
@@ -172,7 +172,8 @@ class Companion(Node):
         self.relay_planner = RelayPlanner(self.radio_p, RelayParams(**(self.sc.get("relay") or {})), self.map)
         self.radio = RadioEndpoint(self, self.id, self._on_radio, self._on_acked,
                                    next_hop=self._next_hop, on_any=self._on_any_frame,
-                                   on_forward=self._on_forward) if self.use_radio else None
+                                   on_forward=self._on_forward,
+                                   ttl=max(DEFAULT_TTL, self.route.p.max_hops)) if self.use_radio else None
 
         self.state = "BOOT"
         self.state_t = 0.0
@@ -1096,10 +1097,13 @@ class Companion(Node):
                 self._next_task()
             return
         if self.state == "RELAY" and cur:
-            if cur not in ids:
-                self._release_relay("re-assigned by the GCS")
-                return
             self.tasks = [t for t in incoming if t["id"] != cur]
+            relay = next((t for t in incoming if t["id"] == cur), None)
+            if relay is None:
+                self._release_relay("re-assigned by the GCS")
+            elif relay["pos"] != self.current["pos"] or relay["alt"] != self.current["alt"]:
+                self.current = relay
+                self._begin_relay(relay)
             return
         if self.state == "NAVIGATE" and cur:
             if cur not in ids:

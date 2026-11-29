@@ -2,8 +2,8 @@
 
 World frame: ENU metres (x East, y North, z Up). WHERE the origin is belongs to the map,
 not to this file: `quake_town` puts it at the GCS, as the Stage 1 Python simulator does,
-and the organisers' `forest_rescue` puts it at the centre of the 500 m x 500 m search area
-with the GCS 365 m west. Either way the Gazebo world is pinned to a geographic origin in
+and `forest_rescue` puts it at the centre of the search area.
+Either way the Gazebo world is pinned to a geographic origin in
 its `<spherical_coordinates>`, and that same origin is what converts a UAV's GPS fix into
 the world frame - and, more to the point, converts a position goal back into the latitude
 and longitude ArduPilot is commanded with.

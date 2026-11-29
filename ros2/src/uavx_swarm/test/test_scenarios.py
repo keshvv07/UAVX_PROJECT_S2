@@ -14,7 +14,9 @@ import yaml
 from uavx_swarm import common          # the ENU origin is module state: read it through here
 from uavx_swarm.common import load_scenario, set_origin
 from uavx_swarm.coverage import partition
-from uavx_swarm.radio_model import load_radio_params
+from uavx_swarm.radio_model import load_radio_params, predict_pdr
+from uavx_swarm.relay_plan import LIVE, RelayParams, RelayPlanner
+from uavx_swarm.routing import RouteParams, RouteTable
 from uavx_swarm.world_map import WorldMap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -124,14 +126,54 @@ def gc1():
     return load_scenario(os.path.join(CONFIG, "gc1.yaml"))
 
 
-def test_gc1_flies_the_organisers_map_with_four_to_five_uavs(gc1):
+def test_gc1_fleet_fits_on_the_forest_apron(gc1):
     assert gc1["map"] == "forest_rescue" and gc1["world"] == "uavx_forest"
-    assert 4 <= len(gc1["uavs"]) <= 5                     # Q10/Q44: a justified small fleet
     m = WorldMap.load(os.path.join(GAZEBO, "maps", "forest_rescue.yaml"))
     assert tuple(gc1["gcs"]["position_m"]) == tuple(m.gcs_antenna_m)
     pads = {tuple(p) for p in m.pads}
     for u in gc1["uavs"]:
         assert tuple(u["pad_m"][:2]) in pads, f"{u['id']} does not start on a real pad"
+
+
+def test_gc1_can_route_a_live_report_from_the_farthest_poi(gc1):
+    m = WorldMap.for_scenario(gc1)
+    radio = load_radio_params(gc1)
+    relay = RelayPlanner(radio, RelayParams(**gc1["relay"]), m)
+    gcs = tuple(gc1["gcs"]["position_m"])
+    relay.set_gcs(gcs)
+    x0, x1, y0, y1 = m.mission_area
+    inset = gc1["targets"]["inset_m"]
+    corners = [(x, y) for x in (x0 + inset, x1 - inset) for y in (y0 + inset, y1 - inset)]
+    poi = gc1["pois"][0]
+    assert tuple(poi["pos_m"]) == max(corners, key=lambda p: math.dist(gcs[:2], p))
+    assert all(math.dist(poi["pos_m"], tree[:2]) > gc1["targets"]["min_tree_m"]
+               for tree in m.canopy.trees)
+    logic = gc1["gcs_logic"]
+    assert logic["stage_escorts"] and poi["priority"] >= logic["escort_priority"]
+    budget = len(gc1["uavs"]) - logic["min_surveyors"]
+    assert len(gc1["uavs"]) == 14 and budget == logic["max_relays"] == 13
+
+    # The relays are positioned using the approximate report given to the GCS.
+    alt = logic["survey_alt_m"]
+    target = (*poi["reported_m"], alt)
+    chain = relay.decide(poi["id"], gcs, target, budget)
+    assert chain.mode == LIVE and chain.relays == chain.needed == budget
+    assert relay.relays_needed(gcs, (*poi["pos_m"], alt)) == budget
+    path = [gcs, *chain.points, (*poi["pos_m"], alt)]
+    params = RouteParams(**gc1["routing"])
+    neighbour_id, cost, next_hop, hops = "gcs", 0.0, "", 0
+    for i, (a, b) in enumerate(zip(path, path[1:]), 1):
+        assert math.dist(a, b) <= radio.max_range_m
+        pdr = predict_pdr(radio, a, b, gcs_link=(i == 1), world_map=m)
+        assert pdr >= relay.p.min_planned_pdr
+        table = RouteTable(f"uav{i}", params=params)
+        table.on_frame(neighbour_id, 1, 0.0)
+        table.on_frame(neighbour_id, 2, 0.0)
+        table.on_advert(neighbour_id, cost, next_hop, hops, 0.0)
+        table.update(0.0)
+        neighbour_id, cost, next_hop, hops = table.id, table.cost, table.next_hop, table.hops
+    assert hops == len(path) - 1 == 14
+    assert gc1["pass"]["max_report_hops"] == hops - 1
 
 
 def test_gc1_honours_every_numeric_constraint(gc1):
@@ -143,13 +185,16 @@ def test_gc1_honours_every_numeric_constraint(gc1):
     assert load_radio_params(gc1).max_range_m == 100.0                # Q13
     assert gc1["companion"]["cruise_speed_mps"] <= gc1["ap_params"]["WP_SPD"]
     assert gc1["gcs_logic"]["speed_mps"] <= gc1["ap_params"]["WP_SPD"]
-    # the fence has to reach the far corner of the search area from the pads
-    far = math.dist((gc1["uavs"][0]["pad_m"][0], gc1["uavs"][0]["pad_m"][1]), (250.0, 250.0))
-    assert gc1["ap_params"]["FENCE_RADIUS"] > far
+    # ArduPilot centres its cylindrical fence on each vehicle's own home.
+    m = WorldMap.load(os.path.join(GAZEBO, "maps", "forest_rescue.yaml"))
+    x0, x1, y0, y1 = m.mission_area
+    for u in gc1["uavs"]:
+        far = max(math.dist(u["pad_m"][:2], (x, y)) for x in (x0, x1) for y in (y0, y1))
+        assert gc1["ap_params"]["FENCE_RADIUS"] > far
 
 
 def test_gc1_sectors_fit_inside_one_battery(gc1):
-    """Four quadrants at 10 m/s, with room left for a ferry trip and the flight home."""
+    """Every sector leaves room for a ferry trip and the flight home."""
     from uavx_swarm.coverage import lane_spacing_m, lanes, sweep_time_s
     m = WorldMap.load(os.path.join(GAZEBO, "maps", "forest_rescue.yaml"))
     gcs = tuple(gc1["gcs"]["position_m"])
@@ -176,7 +221,7 @@ def test_gc1_relay_heights_keep_the_separation_minimum(gc1):
 
 def test_gc1_target_field_matches_how_the_organisers_place_theirs(gc1):
     t = gc1["targets"]
-    assert t["count"] == 10                            # five site types, two of each
+    assert t["count"] + len(gc1["pois"]) == 10
     assert t["min_separation_m"] >= 15.0               # their ROI_MIN_SEPARATION_M
     assert t["at_start"] < t["count"]                  # Q20: not all available at the start
     assert t["appear_window_s"][0] >= 30.0             # their ROI_APPEAR_WINDOW_S lower bound

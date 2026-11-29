@@ -1,4 +1,4 @@
-"""Area coverage: how a 500 m x 500 m search area is split up and swept.
+"""Area coverage: how the map's search area is split up and swept.
 
 The organisers give a search area, not a list of waypoints (Q6, Q19-Q20: the Points of
 Interest appear at times nobody tells the swarm in advance), so a surveyor's real job is

@@ -11,7 +11,7 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
 | Q | Requirement | Status | Where |
 |---|---|---|---|
 | Q1 | Any simulator is allowed if the physics are right, but the environment must be packaged in Docker | **open** | Gazebo Harmonic + ArduPilot SITL gives the physics (real firmware, lock-step). **No Dockerfile yet** - the single biggest outstanding item; see "Outstanding" below |
-| Q2 | Isaac Sim or another simulator is acceptable | n/a | Gazebo Harmonic, with the organisers' own world geometry |
+| Q2 | Isaac Sim or another simulator is acceptable | n/a | Gazebo Harmonic with scenery derived from the organisers' world |
 | Q3 | Team PUSHPAK runs it on their GPU hardware | **open** | depends on Q1; `headless_rendering:=true` already exists for a container without a display |
 | Q4 | Submit source, execution scripts, physics models, communication models, config and logs | partly | all present in the repository (`ros2/`, `run_level.sh`, `setup_ws.sh`, `radio.yaml`, run outputs); packaging is Q1 |
 | Q5 | They evaluate the logs with their own scripts | **done** | `events.jsonl`, `timeseries.csv`, `packets.csv`, `summary.json`, `target_field.json` - all machine-readable, documented in `ros2/README.md` |
@@ -20,11 +20,11 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
 
 | Q | Requirement | Status | Where |
 |---|---|---|---|
-| Q6 | 500 m x 500 m, not 1 km x 1 km | **done** | `maps/forest_rescue.yaml` `mission_area:`; `test_forest_map.py::test_search_area_is_500_by_500_on_the_origin` |
+| Q6 | Organisers specify 500 m x 500 m | **custom variant** | This checkout uses 1000 m x 1000 m. See `maps/forest_rescue.yaml` and `test_forest_map.py::test_search_area_is_1000_by_1000_on_the_origin`. |
 | Q7 | 20 minute maximum endurance | **done** | `companion.FakeBattery(endurance_min)`, `gc1.yaml` `battery.endurance_min: 20`; referee criterion `endurance_respected` |
 | Q8 | Battery parameters may vary; the algorithm must adapt | **done** | endurance is one number that every decision derives from (return-home, relay eligibility, whether a ferry trip is affordable). the control console's endurance control changes it mid-run, and the panel has a control for it |
 | Q9 | No minimum return reserve prescribed | **done** | `reserve_pct` is our own safety margin, not a limit we claim |
-| Q10 | Fleet size is the team's decision; a large fleet is discouraged | **done** | five, justified by the relay arithmetic in `docs/architecture.md`; `test_scenarios.py::test_gc1_flies_the_organisers_map_with_four_to_five_uavs` pins 4-5 |
+| Q10 | Fleet size is the team's decision; a large fleet is discouraged | **custom variant** | The 1 km scenario allocates 13 relays and one surveyor for a live link to T10. `test_scenarios.py` checks the fleet, pads and route. |
 | Q11 | UAV type is the team's choice, to be justified | **done** | `uavx_quad`: an ArduPilot Iris with a nadir camera and a rangefinder - the sensors Q14 makes mandatory and nothing it cannot lift |
 | Q12 | 10 m/s recommended, not fixed | **done** | `gc1.yaml` `ap_params: {WP_SPD: 10, ...}`, kept per-scenario so Levels 1-4 keep the 5 m/s they are scored against; referee checks truth speed |
 | Q13 | 100 m maximum inter-UAV range | **done** | `radio.yaml` `max_range_m: 100`, a hard zero beyond it; referee criterion `comm_range_limit`; `test_scenarios.py::test_radio_is_the_organisers_radio` forbids any scenario widening it |
@@ -37,7 +37,7 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
 | Q15 | Extra sensors allowed | **done** | a downward rangefinder is fitted and used for the geolocation height |
 | Q16 | Configuration changes allowed, to be justified | **done** | `models/uavx_quad/model.sdf`; the launch strips the camera or rangefinder for a UAV that does not need one |
 | Q17 | No prescribed field of view | **done** | 1.2 rad horizontal, 640x480; the coverage planner derives the lane spacing from it rather than from a guess (`coverage.swath_m`) |
-| Q18 | No prescribed altitude; balance coverage against detection | **done** | 35 m survey height: a 48 m x 36 m footprint, 34 m lanes at 30 % overlap, one quadrant in about 200 s. Relays hold 55 m, each UAV transits at its own height |
+| Q18 | No prescribed altitude; balance coverage against detection | **done** | A 35 m survey height gives a 48 m x 36 m footprint and 34 m lanes at 30 % overlap. Relays hold 55 m. Each UAV transits at its own height. |
 
 ## 4. Points of interest
 
@@ -76,7 +76,7 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
 | Q | Requirement | Status | Where |
 |---|---|---|---|
 | Q36 | No GPS noise in this challenge | **done** | none injected; the EKF error against ground truth is still measured in `bench_check` |
-| Q37 | Evaluation maps will be like the one shared | **done** | the shared one is used: `tools/gen_forest_site.py` generates the map and world from the organisers' `roi_forest` coordinates and `site.py` layout |
+| Q37 | Evaluation maps will be like the one shared | **custom variant** | `tools/gen_forest_site.py` scales the organisers' forest coordinates and preserves the apron layout. |
 | Q38 | Slower or faster than real time is fine | **done** | ArduPilot and Gazebo run in lock-step, so the verdict does not depend on wall-clock speed; the real-time factor is reported |
 
 ## 8. Onboard computing
@@ -98,7 +98,7 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
 | Q42.5 | Communication reliability | **done** | status PDR, frame PDR, latency mean and p95, connectivity availability, downtime per UAV |
 | Q42.6 | PoI detection and reporting performance | **done** | per PoI: who found it, when, geolocation error, report latency, hops, image |
 | Q43 | Judged on reproducibility of the submitted environment | partly | seeds make a run replayable (`--seed N`); the container is Q1 |
-| Q44 | Scalability and efficiency, not brute force | **done** | five UAVs with the arithmetic to justify it; roles decided at run time; `docs/architecture.md` |
+| Q44 | Scalability and efficiency, not brute force | **custom variant** | The 14-aircraft fleet is sized to the farthest live route in the 1 km scenario. See `docs/architecture.md`. |
 
 ## 10. Design strategy
 
@@ -120,10 +120,8 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
    25 m; `poi_detector` finds a red ground marker by colour. The detection pipeline and the
    geolocation are unchanged either way, but reading their plates (and reporting the marker
    id) would match their world exactly. `cv2.aruco` needs `opencv-contrib`.
-3. **A full Gazebo run of `gc1`.** Everything here is checked by 114 offline tests and by
-   the geometry; the end-to-end behaviour of five UAVs in the forest has not been flown
-   yet. Expect to tune `ferry_after_s`, `fail_timeout_s` and `lost_timeout_s` on the first
-   few runs.
+3. **A full Gazebo run of `gc1`.** The offline tests cover pad placement and the live
+   route to T10. The full search also needs to exercise the relay handoffs and coverage.
 4. **Licensing note.** The map is generated from the organisers' *coordinates* with our own
    geometry; no file from their LGPL-3.0 `uavsim` repository is copied into this MIT one. If
    their SDF or meshes are ever vendored directly, the licence needs revisiting first.

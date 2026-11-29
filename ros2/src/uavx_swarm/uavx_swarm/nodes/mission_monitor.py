@@ -890,7 +890,11 @@ class MissionMonitor(Node):
             ax.add_collection3d(Poly3DCollection(faces, facecolor=o.color, edgecolor=(0.25, 0.25, 0.25, 0.6),
                                                  linewidths=0.4, alpha=0.55))
             ax.text(o.cx, o.cy, o.height + 2, o.id, fontsize=7, color="0.25")
-        if x0 < 75 < x1:
+        if area:
+            west, east, south, north = area
+            ax.plot([west, east, east, west, west], [south, south, north, north, south],
+                    [0] * 5, color=(0.9, 0.75, 0.1), lw=1.5)
+        elif x0 < 75 < x1:
             ax.plot([75, 75], [max(y0, -500), min(y1, 500)], [0, 0], color=(0.9, 0.75, 0.1), lw=1.5)
         gx, gy, gz = self.gcs_pos
         ax.plot([gx, gx], [gy, gy], [0, gz], color="k", lw=2.5)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Import the GC1 scenery and generate its planner map from an organiser checkout.
+"""Generate the 1 km GC1 forest world and its planner map from an organiser checkout.
 
     python3 tools/gen_forest_site.py --uavsim ~/src/uavsim
 
@@ -11,17 +11,22 @@ from __future__ import annotations
 import argparse
 import math
 import os
-import re
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 
+# The source forest is a 500 m square centred on the ENU origin.
+SOURCE_SIDE_M = 500.0
+MAP_SIDE_M = 1000.0
+HALF_SIDE_M = MAP_SIDE_M / 2
+MISSION_EXTENT = (-HALF_SIDE_M, HALF_SIDE_M, -HALF_SIDE_M, HALF_SIDE_M)
+
 # ----------------------------------------------------------------- organisers' GCS site
-# uavsim/site.py SiteLayout() defaults, and DEFAULT_GCS_POSE.
-SITE_POSE = (-365.0, 0.0, 0.0)
+# uavsim/site.py SiteLayout() defaults. Leave 100 m from apron front to forest edge.
 PAD_ROWS, PAD_COLS = 4, 6
 PAD_SPACING_M = 6.0
 PAD_RADIUS_M = 1.6
@@ -29,23 +34,23 @@ APRON_MARGIN_M = 3.0
 APRON_LENGTH_M = PAD_ROWS * PAD_SPACING_M + 2 * APRON_MARGIN_M      # 30 m, along +x (at the ROI)
 APRON_WIDTH_M = PAD_COLS * PAD_SPACING_M + 2 * APRON_MARGIN_M       # 42 m
 FRONT_X_M = APRON_LENGTH_M / 2.0                                    # 15 m, site frame
+SITE_X_M = MISSION_EXTENT[0] - 100.0 - FRONT_X_M
 SHELTER_Y_M = -(PAD_COLS * PAD_SPACING_M / 2) - 8                   # -26 m, site frame
 MAST_HEIGHT_M = 10.0
 # uavsim world.py DEFAULT_ORIGIN: the CMAC origin its ArduPilot parameter files assume.
 ORIGIN = {"latitude_deg": -35.389138, "longitude_deg": 149.219188, "elevation_m": 580.0}
 
 # ----------------------------------------------------------------- organisers' ROI
-MISSION_EXTENT = (-250.0, 250.0, -250.0, 250.0)
 SPECIES = {                      # from the ROI collision cylinders
-    "oak": {"radius_m": 5.0, "height_m": 6.5, "trunk_r_m": 0.45, "color": [0.17, 0.36, 0.15], "count": 436},
-    "pine": {"radius_m": 1.6, "height_m": 5.1, "trunk_r_m": 0.30, "color": [0.13, 0.30, 0.18], "count": 290},
+    "oak": {"radius_m": 5.0, "height_m": 6.5, "trunk_r_m": 0.45, "color": [0.17, 0.36, 0.15]},
+    "pine": {"radius_m": 1.6, "height_m": 5.1, "trunk_r_m": 0.30, "color": [0.13, 0.30, 0.18]},
 }
 CANOPY_LOSS_DB_PER_M = 0.4       # leafy canopy at a few GHz (ITU-R P.833 order of magnitude)
 CANOPY_MAX_LOSS_DB = 25.0
 
 
 def site_to_world(x: float, y: float) -> tuple[float, float]:
-    return SITE_POSE[0] + x, SITE_POSE[1] + y
+    return SITE_X_M + x, y
 
 
 def pad_slots() -> list[tuple[float, float]]:
@@ -59,26 +64,26 @@ def pad_slots() -> list[tuple[float, float]]:
     return out
 
 
-def read_trees(uavsim: Path) -> list[tuple[float, float, int]]:
-    """(x, y, species_index) for every trunk, in the organisers' SDF order: oaks then pines."""
-    sdf = uavsim / "worlds" / "fragments" / "roi_forest.sdf"
-    if sdf.is_file():
-        text = sdf.read_text(encoding="utf-8")
-        found = re.findall(r'<collision name="(Oak|Pine)_Tree_\d+_collision">\s*<pose>([^<]*)</pose>', text)
-        trees = []
-        for species, pose in found:
-            x, y = pose.split()[:2]
-            trees.append((round(float(x), 2), round(float(y), 2), 0 if species == "Oak" else 1))
-        if trees:
-            return trees
-    meta = uavsim / "worlds" / "fragments" / "roi_forest.yaml"
-    if not meta.is_file():
-        raise SystemExit(f"neither {sdf} nor {meta} found - pass --uavsim <clone of the organisers' uavsim>")
-    import yaml
-    data = yaml.safe_load(meta.read_text(encoding="utf-8")) or {}
-    oaks = SPECIES["oak"]["count"]
-    return [(round(float(t[0]), 2), round(float(t[1]), 2), 0 if i < oaks else 1)
-            for i, t in enumerate(data.get("trees") or [])]
+def resize_scenery(sdf: ET.Element) -> list[tuple[float, float, int]]:
+    """Spread the scenery in XY and take the planner's trunk centres from the collisions."""
+    scale = MAP_SIDE_M / SOURCE_SIDE_M
+    link = sdf.find("./world/model[@name='forest_scenery']/link")
+    if link is None:
+        raise ValueError("upstream world is missing the forest_scenery link")
+    trees = []
+    for part in link.findall("visual") + link.findall("collision"):
+        name = part.attrib["name"]
+        pose = part.find("pose")
+        x, y, *rest = pose.text.split()
+        x, y = float(x) * scale, float(y) * scale
+        pose.text = " ".join([f"{x:.3f}", f"{y:.3f}", *rest])
+        if name.startswith("grass_"):
+            size = part.find("geometry/box/size")
+            sx, sy, sz = size.text.split()
+            size.text = f"{float(sx) * scale:g} {float(sy) * scale:g} {sz}"
+        elif part.tag == "collision" and name.startswith(("Oak_Tree_", "Pine_Tree_")):
+            trees.append((round(x, 2), round(y, 2), int(name.startswith("Pine_Tree_"))))
+    return trees
 
 
 # ----------------------------------------------------------------------------- map file
@@ -89,27 +94,12 @@ def write_map(trees, path: Path) -> None:
     apron_x, apron_y = site_to_world(0.0, 0.0)
     x0, x1, y0, y1 = MISSION_EXTENT
     lines = [
-        "# forest_rescue - the PUSHPAK Grand Challenge 1 forest search site.",
-        "#",
-        "# GENERATED by uavx_gazebo/tools/gen_forest_site.py from the organisers' simulation",
-        "# environment (uavsim: worlds/fragments/roi_forest.* and uavsim/site.py). Do not edit by",
-        "# hand - re-run the generator. Every number below is the organisers'.",
-        "#",
-        "# Frame: world ENU metres, origin at the CENTRE of the 500 m x 500 m search area (the",
-        "# organisers' geographic origin), so the GCS sits at x = -365 and the forest spans",
-        "# x, y in [-250, 250]. Heights are above ground.",
-        "#",
-        "#   apron rear    -380      pad rows -374 .. -356      apron front -350",
-        "#   ............. 100 m of open ground .............",
-        "#   forest edge   -250      forest centre 0            forest edge  +250",
-        "#",
-        "# The geometry that follows drives the Gazebo world, the companions' path planning, the",
-        "# radio channel (canopy and mast shadowing), the coverage planner and the referee.",
+        "# GENERATED by uavx_gazebo/tools/gen_forest_site.py from the organisers' GC1 scenery.",
+        "# World ENU metres. The origin is the centre of the search area. Heights are above ground.",
         "name: forest_rescue",
         "description: >",
-        "  The organisers' forest search site: a 500 m x 500 m wooded search area centred on the",
-        f"  world origin ({len(trees)} trees, perimeter posts every 20 m), with the ground control",
-        "  station 365 m west of it - its apron edge 100 m short of the tree line.",
+        f"  A {MAP_SIDE_M:g} m x {MAP_SIDE_M:g} m forest with {len(trees)} trees.",
+        f"  The apron is centred {abs(apron_x):g} m west of the origin, with 100 m to the forest edge.",
         "scenery_world: uavx_forest.sdf",
         "planner_cell_m: 6.0",
         "",
@@ -120,7 +110,6 @@ def write_map(trees, path: Path) -> None:
         f"  longitude_deg: {ORIGIN['longitude_deg']}",
         f"  elevation_m: {ORIGIN['elevation_m']}",
         "",
-        "# The area to be surveyed: 500 m x 500 m (organisers' Q6).",
         "mission_area:",
         f"  x: [{x0}, {x1}]",
         f"  y: [{y0}, {y1}]",
@@ -128,8 +117,8 @@ def write_map(trees, path: Path) -> None:
         "# Flight envelope the referee enforces: the search area, the transit corridor and the",
         "# GCS apron, plus margin; 100 m ceiling as in uavx_quad.parm (FENCE_ALT_MAX).",
         "geofence:",
-        "  x: [-420.0, 300.0]",
-        "  y: [-300.0, 300.0]",
+        f"  x: [{apron_x - FRONT_X_M - 40.0}, {x1 + 50.0}]",
+        f"  y: [{y0 - 50.0}, {y1 + 50.0}]",
         "  z_max: 100.0",
         "",
         "gcs:",
@@ -170,18 +159,20 @@ def write_map(trees, path: Path) -> None:
         "  trees:",
     ]
     lines += [f"    - [{x}, {y}, {s}]" for x, y, s in trees]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
 # --------------------------------------------------------------------------- world file
-def write_world(uavsim: Path, path: Path) -> None:
+def write_world(uavsim: Path, path: Path) -> list[tuple[float, float, int]]:
     sys.path.insert(0, str(uavsim.resolve()))
-    from uavsim.world import WorldSpec, build
+    from uavsim.adapter import Pose
+    from uavsim.world import WorldSpec, build, terrain_patch
 
     # Upstream provides the complete static site. The mission manager places PoIs
     # during flight, so the upstream renderer gets its default empty target list.
+    site = Pose(x=SITE_X_M)
     with tempfile.TemporaryDirectory() as temp:
-        built = build(WorldSpec(name="uavx_forest"), Path(temp))
+        built = build(WorldSpec(name="uavx_forest", gcs_pose=site), Path(temp))
         text = built.info.sdf_path.read_text(encoding="utf-8")
 
     # Resolve the same versioned Fuel resources from the installed Gazebo package.
@@ -194,7 +185,18 @@ def write_world(uavsim: Path, path: Path) -> None:
                         '    <plugin filename="gz-sim-air-speed-system" name="gz::sim::systems::AirSpeed"/>\n'
                         '    <plugin filename="gz-sim-altimeter-system" name="gz::sim::systems::Altimeter"/>\n'
                         + anchor, 1)
-    path.write_text(text, encoding="utf-8", newline="\n")
+    sdf = ET.fromstring(text, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    trees = resize_scenery(sdf)
+    # The upstream renderer calculated the GCS ground patch against the source forest.
+    # Recompute it so that its east edge meets the westernmost grass tiles.
+    patch = terrain_patch(site, {"ground_extent": MISSION_EXTENT})
+    terrain = sdf.find("./world/model[@name='ground_plane']/link/visual[@name='terrain']")
+    terrain.find("pose").text = f"{patch['cx']} {patch['cy']} {-patch['depth']} 0 0 0"
+    terrain.find("geometry/box/size").text = f"{patch['sx']} {patch['sy']} {patch['depth']}"
+    header = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<!-- Generated by uavx_gazebo/tools/gen_forest_site.py from the uavsim forest. -->\n')
+    path.write_text(header + ET.tostring(sdf, encoding="unicode") + "\n", encoding="utf-8", newline="\n")
+    return trees
 
 
 def main(argv=None) -> int:
@@ -205,13 +207,12 @@ def main(argv=None) -> int:
     ap.add_argument("--world-out", type=Path, default=PKG / "worlds" / "uavx_forest.sdf")
     args = ap.parse_args(argv)
 
-    trees = read_trees(args.uavsim.expanduser())
-    oaks = sum(1 for t in trees if t[2] == 0)
     args.map_out.parent.mkdir(parents=True, exist_ok=True)
     args.world_out.parent.mkdir(parents=True, exist_ok=True)
+    trees = write_world(args.uavsim.expanduser(), args.world_out)
     write_map(trees, args.map_out)
-    write_world(args.uavsim.expanduser(), args.world_out)
-    corner = math.hypot(MISSION_EXTENT[1] - SITE_POSE[0], MISSION_EXTENT[3])
+    oaks = sum(1 for t in trees if t[2] == 0)
+    corner = math.dist(site_to_world(6.0, SHELTER_Y_M), (MISSION_EXTENT[1], MISSION_EXTENT[3]))
     print(f"{args.map_out}: {len(trees)} trees ({oaks} oak, {len(trees) - oaks} pine), "
           f"{PAD_ROWS * PAD_COLS} pads")
     print(f"{args.world_out}: imported Gazebo scenery")
