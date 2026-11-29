@@ -1,4 +1,4 @@
-"""Area coverage: camera swath, sector split, lane paths and resuming after a ferry trip."""
+"""Area coverage: camera swath, sector split, lane paths and resuming after an interruption."""
 import math
 
 import pytest
@@ -80,7 +80,7 @@ def test_lanes_start_at_the_corner_nearest_the_uav():
 
 
 def test_sweep_time_is_what_the_mission_budget_assumes():
-    """One quadrant at 10 m/s has to fit inside a 20 minute battery with room for a ferry."""
+    """One quadrant at 10 m/s has to fit inside a 20 minute battery with reserve for the flight home."""
     sector = cov.partition(AREA, 4, GCS)[0]
     pts = cov.lanes(sector, cov.lane_spacing_m(35.0), inset_m=cov.lane_spacing_m(35.0) / 2)
     assert cov.path_length_m(pts) < 2500.0
@@ -88,7 +88,7 @@ def test_sweep_time_is_what_the_mission_budget_assumes():
 
 
 def test_sweep_plan_resumes_where_it_broke_off():
-    """The point of the partial ferry: a round trip costs progress, not the sweep."""
+    """An interrupted sweep retains its progress."""
     sector = cov.partition(AREA, 4, GCS)[0]
     plan = cov.SweepPlan(sector.id, cov.lanes(sector, 40.0))
     total = len(plan.points)
@@ -97,7 +97,7 @@ def test_sweep_plan_resumes_where_it_broke_off():
     broke_off_at = plan.resume_point
     assert plan.index == 3
     assert not plan.done
-    # ... a ferry trip happens here, which does not touch the plan ...
+    # An interruption leaves the plan intact.
     assert plan.resume_point == broke_off_at
     assert plan.remaining == total - 3
     assert 0.0 < plan.progress < 1.0

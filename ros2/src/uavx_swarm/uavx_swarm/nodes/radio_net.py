@@ -36,16 +36,15 @@ import os
 import random
 
 import rclpy
-import yaml
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from std_msgs.msg import String
 from uavx_interfaces.msg import LinkState, NetworkState, RadioPacket
 
 from ..common import (EVENT_QOS, RADIO_QOS, SENSOR_QOS, EventBus, dumps, load_scenario,
-                      now_s, share_dir, spin)
+                      now_s, spin)
 from ..radio_backend import make_backend
-from ..radio_model import RadioParams, frame_success, latency_ms
+from ..radio_model import delivery_pdr, frame_success, latency_ms, load_radio_params, pdr_from_snr
 from ..world_map import WorldMap
 
 
@@ -56,19 +55,17 @@ class RadioNet(Node):
         self.declare_parameter("run_dir", ".")
         self.declare_parameter("seed", 7)
         sc = load_scenario(self.get_parameter("scenario").value)
-        with open(os.path.join(share_dir(), "config", "radio.yaml"), encoding="utf-8") as fh:
-            base = yaml.safe_load(fh) or {}
-        base.update(sc.get("radio", {}))
-        self.p = RadioParams.from_dict(base)
+        self.p = load_radio_params(sc)
         seed = int(self.get_parameter("seed").value)
         self.rng = random.Random(seed if seed >= 0 else 7)
         self.map = WorldMap.for_scenario(sc)          # obstacles and canopy attenuate radio paths
-        self.backend = make_backend(sc.get("radio_backend", "internal"), self.p, self.map, self.rng)
+        self.backend = make_backend(sc.get("radio_backend", "internal"), self.p, self.map)
         self.gcs_id = sc["gcs"].get("id", "gcs")
         self.nodes = [self.gcs_id] + [u["id"] for u in sc["uavs"]]
         self.pos: dict[str, tuple] = {self.gcs_id: tuple(sc["gcs"]["position_m"])}
         self.links: dict[tuple, dict] = {}
-        self.outage: dict[str, float] = {}         # node -> until (inf = permanent)
+        self.outage: dict[str, float] = {}
+        self.failed_at: dict[str, tuple | None] = {}
         self.loss: dict[str, tuple] = {}           # node | "*" -> (loss, until)
         self.ber: dict[str, tuple] = {}            # node | "*" -> (ber, until)
         self.jams: list[dict] = []
@@ -111,13 +108,15 @@ class RadioNet(Node):
             ev = json.loads(msg.data)
         except ValueError:
             return
+        if ev.get("source") != "control_panel":
+            return
         t = now_s(self)
         kind = ev.get("type")
         until = t + float(ev["duration_s"]) if ev.get("duration_s") else math.inf
         if kind == "comm_outage":
             self.outage[ev["target"]] = until
         elif kind == "uav_failure":
-            self.outage[ev["target"]] = math.inf
+            self.failed_at.setdefault(ev["target"], self.pos.get(ev["target"]))
         elif kind == "packet_loss":
             self.loss[ev.get("target", "*")] = (float(ev.get("loss", 0.5)), until)
         elif kind == "ber":
@@ -134,9 +133,7 @@ class RadioNet(Node):
             self.loss.clear()
             self.ber.clear()
             self.jams.clear()
-            for n, until_n in list(self.outage.items()):
-                if until_n != math.inf:
-                    del self.outage[n]
+            self.outage.clear()
         else:
             return
         self.events.emit("RADIO_IMPAIRMENT", kind=kind, target=ev.get("target"),
@@ -144,6 +141,10 @@ class RadioNet(Node):
                          until=None if until == math.inf else round(until, 1))
 
     # ---------------------------------------------------------------- channel
+    def _outage_at(self, node: str, t: float) -> bool:
+        return (node in self.failed_at or self.outage.get(node, -1.0) > t
+                or self.outage.get("*", -1.0) > t)
+
     def _impairment(self, a: str, b: str, t: float):
         """(frame survival, extra loss dB, BER, label) for link a-b at time t.
 
@@ -152,21 +153,20 @@ class RadioNet(Node):
         would for a real routing layer that has nothing better.
         """
         for n in (a, b):
-            if self.outage.get(n, -1.0) > t:
+            if self._outage_at(n, t):
                 return 0.0, 0.0, 0.0, "outage"
         survive, label = 1.0, ""
         for key in (a, b, "*"):
             loss, until = self.loss.get(key, (0.0, -1.0))
             if until > t:
                 survive *= (1.0 - loss)
-                label = "packet_loss"
+                if loss > 0.0:
+                    label = "packet_loss"
         ber = 0.0
         for key in (a, b, "*"):
             value, until = self.ber.get(key, (0.0, -1.0))
             if until > t:
                 ber = max(ber, value)
-        if self.p.bit_error_rate > 0.0:
-            ber = max(ber, self.p.bit_error_rate)
         if ber > 0.0:
             survive *= frame_success(ber, self.p.frame_bits)
             label = "ber"
@@ -197,6 +197,7 @@ class RadioNet(Node):
                 q = self.backend.evaluate(a, b, self.pos[a], self.pos[b],
                                           gcs_link=(a == self.gcs_id or b == self.gcs_id),
                                           extra_loss_db=extra, t=t)
+                console_impaired = bool(label)
                 label = label or q.label
                 measured = q.pdr if survive > 0.0 else 0.0
                 prev = self.links.get((a, b))
@@ -207,7 +208,7 @@ class RadioNet(Node):
                 if measured == 0.0:          # out of range / dead radio: no slow fade-out
                     chan = 0.0
                 up = chan >= p.link_down_pdr if was_up else chan >= p.link_up_pdr
-                pdr = chan * survive         # what a frame actually experiences
+                pdr = delivery_pdr(chan, up, survive, console_impaired)
                 self.links[(a, b)] = {"chan": chan, "pdr": pdr, "up": up, "d": q.distance_m,
                                       "snr": q.snr_db, "label": label, "ber": ber,
                                       "extra": q.extra_loss_db, "lat": latency_ms(p, max(pdr, 0.05))}
@@ -221,6 +222,17 @@ class RadioNet(Node):
                 ls.ber = float(ber)
                 ls.extra_loss_db = float(q.extra_loss_db)
                 ls.up = bool(up)
+                ls.console_impaired = console_impaired
+                # Freeze only the pre-failure position when evaluating whether the
+                # operator removed a relay the other aircraft would still have used.
+                if a in self.failed_at or b in self.failed_at:
+                    nominal = self.backend.evaluate(
+                        a, b, self.failed_at.get(a) or self.pos[a], self.failed_at.get(b) or self.pos[b],
+                        gcs_link=(a == self.gcs_id or b == self.gcs_id), t=t)
+                    ls.nominal_up = nominal.pdr >= p.link_up_pdr
+                else:
+                    ls.nominal_up = q.distance_m <= p.max_range_m and pdr_from_snr(
+                        p, q.snr_db + extra) >= p.link_up_pdr
                 ls.impairment = label
                 msg.links.append(ls)
         self.net_pub.publish(msg)
@@ -243,7 +255,7 @@ class RadioNet(Node):
             reason, delivered, lat = "", False, 0.0
             if link is None:
                 reason = "unknown_node"
-            elif self.outage.get(hop_src, -1.0) > t or self.outage.get(dst, -1.0) > t:
+            elif self._outage_at(hop_src, t) or self._outage_at(dst, t):
                 reason = "outage"
             elif not link["up"]:
                 reason = "no_link"
@@ -266,7 +278,7 @@ class RadioNet(Node):
         t = now_s(self)
         while self.queue and self.queue[0][0] <= t:
             _, _, dst, pkt = heapq.heappop(self.queue)
-            if self.outage.get(dst, -1.0) > t:
+            if self._outage_at(dst, t):
                 continue
             final = pkt.final_dst or pkt.dst
             if final in (dst, "*"):
@@ -274,7 +286,7 @@ class RadioNet(Node):
             self.rx_pub[dst].publish(pkt)
 
     def _impairments_now(self, t: float) -> dict:
-        return {"outage": sorted(n for n, u in self.outage.items() if u > t),
+        return {"outage": sorted(n for n in self.nodes if self._outage_at(n, t)),
                 "packet_loss": {k: round(v[0], 3) for k, v in self.loss.items() if v[1] > t},
                 "ber": {k: v[0] for k, v in self.ber.items() if v[1] > t},
                 "jamming": [{"center_m": j["center"], "radius_m": j["radius"],

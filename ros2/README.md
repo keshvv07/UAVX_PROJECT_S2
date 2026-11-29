@@ -20,16 +20,18 @@ The fast Stage 1 Python simulator (its own repo,
 for 100-seed sweeps. This stack is the realistic check: real ArduPilot firmware, lock-step physics
 and sensors, and the same radio model and mission constraints.
 
-### Measured on this laptop (2026-10-13)
+### Historical timings on the development laptop (2026-10-13)
 
 The machine: Ryzen 9 8940HX, RTX 5070 Ti, WSL 2 with 32 threads and 7.4 GiB RAM.
+
+These timings predate the guarded movement policy. The updated radio scenarios require a new Gazebo run.
 
 | Level | Verdict | Highlights | Sim / wall time |
 |---|---|---|---|
 | 0 bench | **PASS 19/19** | all sensors at rate; EKF and GPS within 0.74 m of truth; motor map 1->1, 2->4, 3->2, 4->3 (quad X) | 87 s wall |
 | 1 one UAV | **PASS 6/6** | 4/4 waypoints, landing 0.19 m off the pad centre, true max 5.10 m/s | 145 s / 238 s |
 | 2 + camera | **PASS 9/9** | 3/3 PoIs found from 5-8 m-off reports; geolocation mean 0.57 m, max 0.69 m; 12 images | 172 s / 265 s |
-| 3 + companion | **PASS 11/11** | in-range reports 3.8 s or less under 40 % loss; the 150 m PoI delivered by store-and-forward (30 s, 11 tries); a 38 s silence correctly read as *out of range*, not lost | 193 s / 291 s |
+| 3 + companion | **PASS 11/11** | earlier single-UAV communication benchmark | 193 s / 291 s |
 | 4 two UAVs | **PASS 15/15** | failure of E1's owner detected in 11.0 s, E1 re-allocated and ACKed 0.05 s later; the 6 s outage ridden through; live reports 0.06 s or less; separation 25 m or more | 223 s / 552 s |
 | 3-D mission (`demo3d`, seed 7; recorded before disturbances moved to the console) | **PASS 14/14** | 7/7 PoIs incl. 2 hidden emergencies; all 7 hidden disturbances handled; geolocation mean 0.72 m; 0 collisions, closest approach to a building 10.7 m; separation 25 m or more | 566 s sim |
 
@@ -126,68 +128,25 @@ The equivalent raw command is
 | **0** Bench | `0` | uav1 powers up on pad 1, nothing flies. `bench_check` measures every sensor, reads back the ArduPilot parameters, waits for pre-arm, compares EKF/GPS with ground truth, runs a MAVLink motor test (each motor at 20 %) and arms/disarms over DDS | 19 checks: sensor rates, camera not blank, rangefinder reads the pad, baro/mag plausible, constraint parameters (`WP_SPD` 5, `FENCE_ALT_MAX` 100, ...), pre-arm, frame alignment within 1.5 m, motor-to-output map, arming |
 | **1** One flying UAV | `1` | The companion flies an on-board plan: take off to 30 m, four waypoints at 25-40 m, back to the pad, land | all waypoints, landing error 2 m or less, true speed 5.5 m/s or less, height 100 m or less, no geofence breach |
 | **2** + camera | `2` | Three red PoI targets, each with a reported position 5 to 8 m off. The UAV flies to each one, the nadir camera finds the real target, `poi_detector` geolocates it and saves imagery | all 3 found, geolocation error 2.5 m or less (against the true target), imagery saved |
-| **3** + companion computer | `3` | The GCS assigns the PoIs over the emulated radio. The companion reports each find (ACKed, retransmitted) under 40 % injected packet loss. P3 appears at t = 20 s, 150 m out (beyond range): surveyed out of contact, carried back, delivered | every report reaches the GCS, in-range reports within 10 s of detection, the out-of-range one delivered by store-and-forward, status PDR 0.5 or more |
-| **4** Two UAVs + communication | `4` | Two UAVs on the 25 m and 45 m layers share the PoIs. t = 35: 50 % loss on uav2. t = 75: 6 s outage on uav2. t = 90: emergency PoI E1. t = 100: uav2 motor failure. The GCS detects the loss and re-allocates uav2's PoIs to uav1 | every PoI surveyed incl. E1, re-allocation happened, failure detected within 15 s, the 6 s outage **not** taken for a failure, separation 20 m or more, no collision, uav1 lands |
-| **5** Connected relay chain | `5` | The `connected` policy (below). uav1 is the one surveyor; uav2 holds the relay anchor the GCS computes for each PoI, and uav1 only leaves coverage once it is on station, so P2's and P3's reports travel uav1 → uav2 → GCS live. P4, about 240 m out, is beyond what one relay reaches: uav1 flies a single ferry sortie to it while uav2 holds its anchor, then hands the report over. Nothing is scripted - disturbances come from the operator's panel | every PoI found and reported, reports found on the network home within 10 s, at least one through the relay, a relay took station, P4 delivered by the ferry, at most one ferry at a time, no PoI flown by two UAVs at once, a multi-hop route 95 % of the time off the sortie, no link beyond 100 m, every injected disturbance handled |
+| **3** + companion computer | `3` | One UAV surveys three PoIs within direct GCS coverage; the console can degrade its link | all three reports arrive and the route stays up outside radio impairments |
+| **4** two UAVs + communication | `4` | Two UAVs build a relay route for a remote PoI and return under coverage | all reports arrive, separation is maintained, and console disturbances are scored |
+| **5** Connected relay chain | `5` | One aircraft surveys the town while the other relays when needed; unreachable work is deferred | each PoI reported, a relay takes station and carries a report, and the route stays up outside radio impairments |
 
 Scenario files are plain YAML (`src/uavx_swarm/config/level*.yaml`). Copy one to make a new
 level, for example with more UAVs, or other PoIs, and run it with
 `bash ros2/run_level.sh path/to/my_level.yaml`.
 
-### Level 5: the connected-chain policy
+### Live relay coverage in every radio scenario
 
-Level 5 sets `policy: connected`, which hands tasking to `mission_plan.py` (the GCS) and
-adds a leash and a proper ferry sortie on board (the companion). Every other level keeps the
-`legacy` planner it was scored with. The policy enforces four operating rules:
+The GCS proposes complete relay chains for targets. It queues targets with no feasible
+chain and tries other work. Each horizontal or vertical flight leg is admitted only
+when the planned fleet remains connected to the GCS throughout that leg. The guard also
+checks obstacle clearance and airborne separation, and tests overlapping moves without
+assuming the aircraft move at the same speed. Return and landing use the same gate.
 
-1. **The UAVs stay interconnected.** Every UAV keeps a multi-hop route to the GCS. The only
-   one ever allowed out of it is a surveyor on a ferry sortie (rule 3).
-2. **Reports travel over the multi-hop aerial network, not by ferrying.** One UAV surveys
-   and the rest are its chain. The GCS plans the relay anchors for the PoI, and the surveyor
-   waits in `STAGE` inside coverage until every relay reports `on_station`. Only then is it
-   sent, so it is connected the whole time it works and its report is home in under a second.
-   A report is never ferried just because it is old.
-3. **Ferry only for a PoI the chain cannot reach.** The GCS estimates the distance as the
-   number of relays a live link would need (`relay_plan.relays_needed`). If that is more
-   than the fleet can spare, the PoI is a ferry target. The relays still go as far towards
-   it as they can and **hold their anchors**. The surveyor flies out alone, surveys, keeps
-   the report on board, flies back to the handoff point and hands the report over. The
-   handoff point is the nearest point to the PoI in free air with a predicted link to the
-   chain tip, the last connected UAV.
-4. **One UAV per far PoI.** While a sortie is out, its PoI belongs to that UAV. Nobody else
-   is given it, no second sortie starts, and the chain does not move. The GCS expects the
-   silence and declares the UAV lost only once the sortie is overdue (1.5 x its estimate
-   plus 45 s). A surveyor that is cut off for any other reason also keeps its PoI until
-   it is declared lost, so a PoI is never flown by two UAVs at once.
-
-Off a sortie, the companion's **leash** handles everything that breaks the chain. When its
-route to the GCS goes, it holds position after 3 s. A radio outage or a jammed hop usually
-comes back on its own. If the silence lasts 20 s, it flies back towards the nearest node it
-can still hear, or towards the GCS, until the route returns. A relay on its anchor never
-moves for this, because it is the network. Nor does the GCS move or release a relay while
-another UAV still depends on it for its route home. The relay changes anchor, or lands, only
-once that UAV has reached a spot it stays connected from without it. A UAV with nothing to
-do lands on its own pad (`PARK`) and stays available. Holding in place latches a fixed
-point, so a hovering UAV never creeps out of range.
-
-Level 5 runs **clean**: no disturbance is scripted. The operator injects them live from the
-control console, and each one is logged and scored. The answers:
-
-| Operator injects | What the swarm does |
-|---|---|
-| relay outage / jamming on the chain | the surveyor holds, then pulls back towards the GCS. The GCS waits `fail_timeout_s` (20 s) before calling the relay lost, so a short outage is ridden through |
-| relay killed, or relay sent home on battery | the chain is re-planned without it. The PoI becomes a direct job or a ferry sortie for the same surveyor, never a second UAV |
-| surveyor killed | its PoI goes back to the queue once it is declared lost, and the relay becomes the surveyor |
-| new PoI (shift-click on the panel map) | estimated like any other PoI: live if one relay reaches it, otherwise a ferry sortie. Priority 4 or more pre-empts live work, but never a sortie already out of contact |
-
-The referee measures the rules from ground truth with checks only Level 5 asks for:
-`network_connectivity_min`, `max_concurrent_ferries`, `single_owner`,
-`connected_report_latency_s` (the 10 s rule wherever a multi-hop route existed when the PoI
-was found) and `relayed_reports_min`. The last one counts a report forwarded once as having
-come through a relay. The older `multi_hop_reports_min` that gc1 uses counts only reports
-forwarded twice or more. `test/test_mission_plan.py` checks the same rules offline. It runs the
-planner rule by rule, then flies the whole level kinematically on the real radio model:
-clean, with the relay killed, with a relay outage, and with an emergency PoI dropped in.
+A UAV that loses its route holds until it can communicate again. Reliable frames stay in
+the radio outbox and retry over the restored route. Normal in-range delivery is deterministic
+on viable links. Console impairments still affect the radio and are recorded.
 
 ### 3-D mission (`demo3d`)
 
@@ -259,8 +218,8 @@ How the swarm handled it:
 
 **What this run shows still needs work**, all to be fixed by later levels:
 
-- 5 of 7 reports were ferried (store-and-forward, 32 to 167 s late), because most of the town is
-  beyond the 100 m range. Level 5 relays fix that.
+- In the historical run, 5 of 7 reports arrived 32 to 167 s late. The current
+  policy gates movement on live coverage.
 - Detecting a failure out of range took 91 s. A watchdog based on when the UAV is expected back
   would cut it.
 
@@ -319,28 +278,18 @@ GCS mast -> area centre          610 m     6 relays
 GCS mast -> T10 (485, 485)       1207 m    13 relays
 ```
 
-A hop is `range_for_pdr(0.85) x 0.9` = 90 m, with a shorter first hop (80 m) for the climb
-from the 10 m ground antenna to the 55 m relay height. The 14-UAV fleet can allocate 13
-relays and one surveyor to T10. The route allows 14 radio links including the final link
-to the GCS. The GCS selects a delivery mode for each target (`relay_plan.decide`).
+The planning hop spacing is about 90 m. The first horizontal hop is about 78 m
+because the route climbs from the 10 m ground antenna to the 60 m relay altitude.
+T10 uses 13 relay aircraft and one surveyor. The routing limit counts 14 links, and
+the report metric counts 13 forwards. The movement guard reserves 6 m below the
+hard radio range for tracking error and checks the map along the planned legs.
 
-| Mode | When | What happens |
-|---|---|---|
-| **LIVE** | the chain fits in the relays the fleet can spare | relays take their anchors before the surveyor leaves coverage; the report arrives inside the organisers' 10 s |
-| **FERRY** | it does not fit | relays go as far out as the fleet allows, the surveyor works beyond them and buffers, then flies to the **handoff point** - the nearest point to it inside the chain tip's range - and the report multi-hops home from there |
-| **BLIND** | nothing can be spared | plain store-and-forward: the report arrives when the surveyor is back in the GCS's own range |
-
-The ferry distance depends on the sector and the last occupied relay point. The lane index
-survives each detour. During routine searches, one UAV holds the first relay point and
-available surveyors take sectors. For an escort such as T10, the GCS dispatches the
-surveyor once the assigned relays report that they are on station.
-
-Routing is decentralised and has to be: for most of the mission the GCS cannot reach the UAV
-that has to decide. Each node measures its neighbours from the gaps in their beacon sequence
-numbers, charges a weak link ten extra transmissions so a longer chain of good links wins,
-keeps its current next hop while it is within 15 % of the best, and never uses a neighbour
-that routes through it. A UAV several hops out also sends a unicast status along the chain,
-so the GCS can supervise a surveyor it cannot hear directly.
+The GCS uses one surveyor at a time. Relay deployment, repositioning, and recovery
+consume mission time. Reaching the northeast target is a geometry check; full coverage
+and all PoI reports within the GC1 limits still require a completed Gazebo run.
+The referee records unexpected airborne route loss in
+`metrics.network.unexpected_route_down_s` and emits `UNEXPECTED_ROUTE_LOSS`
+when it observes a loss outside a console radio impairment.
 
 ### Disturbances
 
@@ -364,7 +313,7 @@ At most all-but-one UAV can be taken out, so the mission stays feasible.
 A 20 minute aircraft cannot cover a mission whose PoIs appear over 700 s on its own, so a UAV
 that comes home on its battery lands, waits `pad_s` on the pad and launches again
 (`recharge:`). Endurance itself is one number: set `battery.endurance_min` to 15 and the
-return-home arithmetic, relay eligibility and ferry affordability all follow, which is what
+return-home reserve and relay eligibility adapt, which is what
 Q8 asks for. The console changes it mid-run.
 
 ## Centralised control panel
@@ -425,8 +374,8 @@ not come from the console.
 
 | File | Contents |
 |---|---|
-| `summary.json` | verdict, criteria, and the metrics the organisers listed in Q42: positions, inter-UAV range, battery and endurance, mission start and completion times, communication reliability, PoI detection and reporting - plus coverage, relay and ferry sections |
-| `events.jsonl` | every decision and disturbance, in sim time: state changes, sector assignments, chain plans, relay stations, ferry trips, route changes, reports, re-allocations, recoveries |
+| `summary.json` | verdict, criteria, and the metrics the organisers listed in Q42: positions, inter-UAV range, battery and endurance, mission start and completion times, communication reliability, PoI detection and reporting - plus coverage, relay and connectivity sections |
+| `events.jsonl` | every decision and disturbance, in sim time: state changes, sector assignments, chain plans, relay stations, guarded motion, route changes, reports, re-allocations, recoveries |
 | `timeseries.csv` | 2 Hz per UAV: true position, speed, state, battery, GCS link, separation |
 | `packets.csv` | every radio frame per hop: source, next hop, final destination, route taken, hops, delivered or why not (`no_link`, `lost`, `outage`), latency, PDR, bit error rate, distance |
 | `target_field.json` | the PoI field that was drawn, with the seed - what the swarm was actually looking for |
@@ -454,9 +403,9 @@ ros2/
                          world_map.py      map, canopy, A*, radio shadowing, world generation
                          coverage.py       camera swath, sector split, lanes, sweep progress
                          routing.py        ETX distance-vector to the GCS
-                         relay_plan.py     anchor spacing, LIVE/FERRY/BLIND, handoff geometry
-                         mission_plan.py   Level 5's connected-chain policy (one surveyor,
-                                           chain gate, far-PoI ferry, one owner per PoI)
+                         relay_plan.py     validated live relay anchors
+                         mission_plan.py   survey scheduling, relay placement and guarded recall
+                         connected_motion.py  connectivity and clearance checks for flight legs
                          radio_model.py    channel equations, bit error rate
                          radio_backend.py  the ns-3 seam
                          radio_endpoint.py ARQ, multi-hop forwarding, reverse-path ACKs
@@ -466,55 +415,19 @@ ros2/
 ```
 
 The offline suite runs in about two seconds and is where most of the checking happens - the
-organisers' geometry, the coverage planner, the routing table, the relay and ferry decision,
+organisers' geometry, the coverage planner, the routing table, the live relay and movement guards,
 the channel model, multi-hop forwarding, and every scenario's internal consistency:
 
 ```bash
 cd ros2/src/uavx_swarm && python3 -m pytest -q test
 ```
 
-## What is done, and what is left
+## Validation
 
-**Done since the Level 4 baseline.** Everything Level 5 and 6 were planned to add, and the
-Grand Challenge mission on top of it:
+The offline suite exercises chain geometry, the guard for overlapping aircraft movements,
+the radio model, and the planner's dispatch and recall for the bundled fixed targets.
+Run Level 5 in Gazebo to check live relay behavior, then run GC1 to measure forest coverage,
+report delivery, landing, and communication continuity. Keep `summary.json` and
+`events.jsonl` for the verdict and route loss evidence.
 
-- `final_dst` + hop budget on every frame, forwarding on other nodes' behalf, duplicate and
-  loop rejection, reverse-path ACKs, store-and-forward when there is no route at all
-  (`radio_endpoint.py`, `test_radio_endpoint.py`)
-- decentralised ETX distance-vector routing with the Stage 1 simulator's weak-link penalty
-  and 15 % hysteresis, built from neighbour beacons alone (`routing.py`, `test_routing.py`)
-- relay anchors spaced from the channel model, the LIVE / FERRY / BLIND decision, the handoff
-  geometry, and who flies each anchor (`relay_plan.py`, `test_relay_plan.py`) - the Stage 1
-  `relay_selector.py` straight-chain spacing, dog-leg detour and stickiness, ported
-- a `RELAY` state that holds station and forwards, and a `FERRY` state that carries buffered
-  reports into contact and resumes the lane it left (`companion.py`)
-- area coverage: sector split, lane paths from the real camera swath, resumable progress
-  (`coverage.py`, `test_coverage.py`)
-- the 1 km map and world, generated from the organisers' scenery
-  (`tools/gen_forest_site.py`, `test_forest_map.py`)
-- a bit error rate as a first-class impairment, and the documented ns-3 seam
-  (`radio_model.py`, `radio_backend.py`)
-- the centralised control panel the organisers asked for (`control_panel.py`)
-- recharge and relaunch, so a 20 minute aircraft can serve a longer mission
-- the referee extended to the Q42 metric list, plus coverage, relay, ferry and hop metrics
-
-**Left to do**, in the order it matters:
-
-1. **Docker packaging.** Q1, Q3, Q4 and Q43 make the container the submission, and there is
-   no Dockerfile yet. It needs ROS 2 Humble + Gazebo Harmonic + ArduPilot SITL, the
-   workspace built, a one-command entrypoint, the panel's port published, a mounted logs
-   volume and headless rendering on by default.
-2. **Fly `gc1` end to end.** The offline tests check the forest geometry and relay plan.
-   Expect to tune `ferry_after_s`,
-   `fail_timeout_s` and `lost_timeout_s` over the first few runs, and expect `gc1` to take a
-   while on the development laptop - three UAVs with cameras already run at about 0.25x real
-   time.
-3. **ArUco plates.** The organisers' targets carry ArUco 4x4_50 markers readable to about
-   25 m; `poi_detector` finds a red ground marker by colour. The projection and geolocation
-   are unchanged either way, but reading their plates - and reporting the marker id - would
-   match their world exactly. Needs `opencv-contrib` for `cv2.aruco`.
-4. **Imagery as traffic.** A camera stream makes link capacity matter, which the current
-   model ignores (it drops frames, it does not run out of bandwidth).
-
-[docs/organiser_requirements.md](docs/organiser_requirements.md) is the full list, answer by
-answer.
+[docs/organiser_requirements.md](docs/organiser_requirements.md) links the challenge criteria to code.

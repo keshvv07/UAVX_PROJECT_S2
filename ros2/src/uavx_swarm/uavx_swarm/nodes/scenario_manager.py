@@ -39,7 +39,7 @@ from std_msgs.msg import String
 from ..common import EVENT_QOS, LATCHED_QOS, EventBus, dumps, load_scenario, now_s, spin
 from ..world_map import WorldMap
 
-READY_STATES = {"READY", "ARMING", "TAKEOFF", "NAVIGATE", "SURVEY", "HOLD", "TO_COMM", "RETURN", "LANDING"}
+READY_STATES = {"READY", "ARMING", "TAKEOFF", "NAVIGATE", "SURVEY", "HOLD", "MOVE", "RETURN", "LANDING"}
 
 
 class ScenarioManager(Node):

@@ -166,8 +166,7 @@ class SweepPlan:
 
     `advance` is called as the UAV reaches each waypoint. Breaking off (to deliver reports
     through a relay, or to recharge) does not touch the index, so `resume_point` is still
-    the place to come back to - this is what makes a partial data ferry cheap: the surveyor
-    gives up a round trip, not its progress.
+    the place to continue after a task interruption.
     """
     sector_id: str
     points: list[tuple[float, float]]

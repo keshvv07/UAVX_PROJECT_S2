@@ -536,7 +536,7 @@ function logs(){
   const el = $("log"), near = el.scrollTop + el.clientHeight > el.scrollHeight - 30;
   el.innerHTML = (S.events||[]).slice(-70).map(e => {
     const bad = ["UAV_FAILED","UAV_DECLARED_LOST","COLLISION","GEOFENCE_VIOLATION","ROUTE_DOWN"].includes(e.type);
-    const warn = ["DISTURBANCE","PANEL_INJECT","LINK_LOST","BATTERY_RTH","FERRY_START","RADIO_IMPAIRMENT"].includes(e.type);
+    const warn = ["DISTURBANCE","PANEL_INJECT","LINK_LOST","BATTERY_RTH","UNEXPECTED_ROUTE_LOSS","RADIO_IMPAIRMENT"].includes(e.type);
     return `<div class="${bad?"badrow":warn?"warnrow":""}"><span class="t">${(e.t||0).toFixed(1)}</span>
       <span class="ev">${e.type}</span> ${e.src||""}</div>`;
   }).join("");

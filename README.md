@@ -19,10 +19,10 @@ GCS mast → area centre          610 m     6 relays
 GCS mast → T10 (485, 485)       1207 m    13 relays
 ```
 
-The **14-UAV fleet** uses 13 relays and one surveyor for T10, which spawns at mission
-start in the northeast. The other nine PoIs are generated from the seed. In routine
-search, a surveyor beyond the active chain can carry its reports back into radio range
-and return to its last survey lane.
+The **14-UAV fleet** plans 13 relays and one surveyor for T10, which spawns at mission
+start in the northeast. The other nine PoIs are generated from the seed. The GCS
+admits each flight leg and relay move using a live route to the mast. Work beyond
+available relay coverage remains queued.
 
 ## What this simulates
 
@@ -32,12 +32,12 @@ and return to its last survey lane.
 - **The forest world** (`forest_rescue`) contains 726 trees across a 1000 m × 1000 m
   search area centred on the world origin, with perimeter posts every 40 m. The 24-pad
   apron is 615 m west of the origin and the antenna mast is 10 m tall.
-- **The swarm**: the GCS splits the area into sectors and hands them out; each UAV plans its
-  own lanes from its camera's real footprint, finds targets it was never told about,
-  geolocates them, routes its reports home through whatever other UAVs can hear it, and
-  decides for itself when to ferry, when to recharge and when to go home.
+- **The swarm**: the GCS schedules camera lanes, relay positions and recovery while
+  preserving the planned connection. The UAVs geolocate targets and forward reports
+  through the emulated mesh. An aircraft holds if its route is interrupted.
 - **The radio**: log-distance path loss, foliage loss through the canopy, obstacle shadowing,
-  the organisers' hard 100 m range, and injected outages, packet loss, bit errors and jamming.
+  and a hard 100 m range. Viable links deliver every frame in a clean run. The control
+  console injects outages, packet loss, bit errors and jamming.
 - **Disturbances from the control console only**: UAV kills, low batteries, radio outages,
   packet loss, bit error rates, jamming and surprise emergency PoIs are injected live by the
   evaluator. The swarm code and the scenario files generate none, so the swarm never knows
@@ -88,7 +88,7 @@ The offline test suite needs no simulator and no ROS 2 install. From the `ros2` 
 
 ```bash
 cd src/uavx_swarm
-python3 -m pytest -q test      # 128 tests, a few seconds
+python3 -m pytest -q test
 ```
 
 ## The levels
@@ -105,7 +105,7 @@ flowchart TD
     L2["Level 2 : camera<br/>finds and geolocates ground targets"]
     L3["Level 3 : companion computer<br/>GCS tasking and reporting over the radio"]
     L4["Level 4 : two UAVs<br/>communication, a UAV failure and task re-allocation"]
-    L5["Level 5 : connected relay chain<br/>reports come home live through the relay;<br/>only the far PoI is ferried, by one UAV"]
+    L5["Level 5 : connected relay chain<br/>survey and recovery legs remain inside relay coverage"]
     GC1["gc1 : the 1 km forest mission<br/>14 UAVs, a live chain for T10, area coverage<br/>and console-controlled disturbances"]
     L0 --> L1 --> L2 --> L3 --> L4 --> L5 --> GC1
     style GC1 stroke-width:3px

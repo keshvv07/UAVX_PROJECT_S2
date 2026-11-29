@@ -1,4 +1,4 @@
-"""Relay chains and the partial data ferry - the decision the whole Stage 2 strategy rests on."""
+"""Live relay chains under the radio and fleet constraints."""
 import math
 import os
 
@@ -6,7 +6,7 @@ import pytest
 
 from uavx_swarm.common import load_scenario
 from uavx_swarm.radio_model import RadioParams, predict_pdr
-from uavx_swarm.relay_plan import BLIND, FERRY, LIVE, RelayParams, RelayPlanner
+from uavx_swarm.relay_plan import LIVE, UNREACHABLE, RelayParams, RelayPlanner
 from uavx_swarm.world_map import WorldMap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,7 +39,7 @@ def test_hop_spacing_comes_from_the_channel_not_a_guess(planner):
     assert planner.hop_m == pytest.approx(90.0, abs=1.0)
     # the first hop is shorter because it also has to climb to relay height
     assert planner.gcs_hop_m < planner.hop_m
-    assert planner.gcs_hop_m == pytest.approx(80.4, abs=1.5)
+    assert planner.gcs_hop_m == pytest.approx(77.9, abs=1.5)
 
 
 def test_every_planned_hop_really_predicts_the_target_pdr(planner, gcs):
@@ -53,7 +53,7 @@ def test_every_planned_hop_really_predicts_the_target_pdr(planner, gcs):
 
 
 def test_the_relay_counts_that_decide_the_strategy(planner, gcs):
-    """These three numbers are why a 4-5 UAV fleet ferries instead of chaining."""
+    """The larger forest needs more intermediate relays at greater distances."""
     assert planner.relays_needed(gcs, (-500.0, 0.0, SURVEY_ALT)) == 1      # west-edge midpoint
     assert planner.relays_needed(gcs, (0.0, 0.0, SURVEY_ALT)) == 6         # area centre
     assert planner.relays_needed(gcs, FAR_CORNER) == 13
@@ -76,46 +76,15 @@ def test_a_chain_that_fits_is_flown_live(planner, gcs):
     chain = planner.decide("T1", gcs, FOUR_RELAY_SITE, budget=4)
     assert chain.mode == LIVE
     assert chain.relays == chain.needed == 4
-    assert chain.handoff is None
     assert chain.tip is not None
 
 
-def test_a_chain_that_does_not_fit_becomes_a_partial_ferry(planner, gcs):
-    chain = planner.decide("T9", gcs, FAR_CORNER, budget=4)
-    assert chain.mode == FERRY
-    assert chain.needed == 13 and chain.relays == 4
-    assert chain.handoff is not None
-    # the handoff is between the target and the chain tip, and nearer the target
-    d_target = math.dist(chain.handoff[:2], chain.target[:2])
-    d_tip = math.dist(chain.handoff[:2], chain.tip[:2])
-    assert d_target < math.dist(chain.target[:2], chain.tip[:2])
-    assert d_tip < 100.0
-
-
-def test_with_no_relay_available_it_falls_back_to_store_and_forward(planner, gcs):
-    chain = planner.decide("T9", gcs, FAR_CORNER, budget=0)
-    assert chain.mode == BLIND
-    assert chain.relays == 0
-    assert chain.handoff is not None                          # still worth flying towards home
-
-
-def test_the_handoff_point_is_inside_the_relays_radio_range(planner):
-    """"Come back into communication range of the nearest UAV", in numbers."""
-    radio = RadioParams()
-    node = (-60.0, 100.0, 55.0)
-    far = (240.0, 240.0, SURVEY_ALT)
-    h = planner.handoff_point(far, node)
-    assert predict_pdr(radio, h, node) >= planner.p.min_planned_pdr * 0.9
-    # it is the NEAREST such point: a metre further out and the link is worse
-    beyond = (h[0] + (far[0] - h[0]) * 0.08, h[1] + (far[1] - h[1]) * 0.08, h[2])
-    assert math.dist(beyond[:2], node[:2]) > math.dist(h[:2], node[:2])
-    assert h[2] == pytest.approx(far[2])                      # at the ferrying UAV's own level
-
-
-def test_a_node_already_in_range_needs_no_trip(planner):
-    node = (0.0, 0.0, 55.0)
-    here = (20.0, 10.0, SURVEY_ALT)
-    assert planner.handoff_point(here, node)[:2] == pytest.approx(here[:2], abs=0.1)
+@pytest.mark.parametrize("budget", [0, 4, 12])
+def test_a_chain_that_does_not_fit_is_unreachable(planner, gcs, budget):
+    chain = planner.decide("T9", gcs, FAR_CORNER, budget=budget)
+    assert chain.mode == UNREACHABLE
+    assert chain.needed == 13 and chain.relays == 0
+    assert chain.tip is None
 
 
 def test_assignment_fills_the_whole_chain_or_nothing(planner, gcs, forest):
@@ -143,9 +112,8 @@ def test_a_relay_already_on_station_keeps_its_anchor(planner, gcs, forest):
     assert tuple(picks["uav9"]) == tuple(anchor)
 
 
-def test_chain_serialises_for_the_task_message(planner, gcs):
-    chain = planner.decide("T9", gcs, FAR_CORNER, budget=2)
-    d = chain.to_dict()
-    assert d["mode"] == FERRY and d["needed"] == 13 and len(d["points"]) == 2
+def test_chain_serialises_for_the_plan_log(planner, gcs):
+    d = planner.decide("T9", gcs, FAR_CORNER, budget=13).to_dict()
+    assert d["mode"] == LIVE and d["needed"] == 13 and len(d["points"]) == 13
     assert all(isinstance(v, list) and len(v) == 3 for v in d["points"])
-    assert isinstance(d["handoff"], list)
+    assert isinstance(d["tip"], list)
