@@ -1,57 +1,113 @@
-# LEVEL 5 - two UAVs, with departures, relay changes and return gated by live coverage.
-# A PoI beyond the reach of both UAVs remains queued for a feasible chain.
+# Forest search and rescue with GCS camera processing and connected flight.
 level: 5
-name: two_uavs_relay
-description: >
-  One surveyor and one relay in the 3-D town. The surveyor reports through a live
-  route to the GCS, and waits if there is no feasible route. The control console
-  can inject disturbances.
-map: quake_town
-duration_s: 900
+name: forest_5_uavs
+map: forest_rescue_500
+world: uavx_forest_500
+seed: random
+duration_s: 2700
+panel_port: 8089
+gcs:
+  id: gcs
+  position_m: [-359.0, -26.0, 10.0]
+
+ap_params:
+  WP_SPD: 10
+  WP_SPD_UP: 3.0
+  WP_SPD_DN: 2.0
+  WP_ACC: 3.0
+  LOIT_SPEED_MS: 10
+  RTL_SPEED_MS: 10
+  FENCE_RADIUS: 1400         # metres from each home pad, including the far corners
+
 uavs:
-  - id: uav1
-    pad_m: [-25.0, -12.5]
-    cruise_alt_m: 25.0
-    color: [0.1, 0.6, 1.0]
-  - id: uav2
-    pad_m: [-25.0, 12.5]
-    cruise_alt_m: 45.0
-    color: [1.0, 0.55, 0.0]
-components: [companion, poi_detector, radio_net, gcs, scenario_manager, control_panel, pov_viewer, mission_monitor]
+  - {id: uav1, pad_m: [-350.0, -84.0], cruise_alt_m: 30.0, color: [0.10, 0.60, 1.00]}
+  - {id: uav2, pad_m: [-350.0, -55.0],  cruise_alt_m: 34.0, color: [1.00, 0.55, 0.00]}
+  - {id: uav3, pad_m: [-350.0, -26.0],  cruise_alt_m: 38.0, color: [0.20, 0.80, 0.30]}
+  - {id: uav4, pad_m: [-350.0, 3.0],   cruise_alt_m: 42.0, color: [0.85, 0.30, 0.85]}
+  - {id: uav5, pad_m: [-350.0, 32.0],   cruise_alt_m: 46.0, color: [0.95, 0.85, 0.20]}
+
+components: [companion, radio_net, gcs, scenario_manager, control_panel, pov_viewer, mission_monitor]
+
 mission:
   mode: gcs
+  detection_at_gcs: true
+
 companion:
-  survey_s: 15.0
-relay:
+  survey_s: 20.0
+  cruise_speed_mps: 10.0
+  obstacle_clearance_m: 8.0
+  separation_m: 25.0
+  battery:
+    endurance_min: 20.0        # Q7; Q8: change this one number and every decision adapts
+    critical_pct: 20.0
+    reserve_pct: 8.0
+  recharge:                    # Q7 against Q19: a 20 min aircraft, PoIs appearing for longer
+    enabled: true
+    pad_s: 90.0
+    max_cycles: 2
+
+routing:                       # ETX distance-vector (routing.py)
+  window_s: 5.0
+  hysteresis: 0.15
+  min_link_pdr: 0.7
+  weak_link_penalty: 10.0
+  max_hops: 5
+
+relay:                         # relay anchor geometry (relay_plan.py)
+  max_chain: 4
   relay_alt_m: 60.0
   min_planned_pdr: 0.85
+  spacing_safety: 0.9
+  min_battery_pct: 35.0
+
 gcs_logic:
+  speed_mps: 10.0
   coverage: false
   survey_alt_m: 35.0
-  max_relays: 1
-  speed_mps: 5.0
-  fail_timeout_s: 20.0         # outlasts a typical outage, so a relay is not written off for one
-  lost_timeout_s: 90.0
+  max_relays: 4
+  match_radius_m: 25.0
+  fail_timeout_s: 8.0
+  lost_timeout_s: 45.0        # leave time for a temporary console outage to clear
+  min_battery_pct: 30.0
+  poi_window_s: 2280.0
+  mission_time_s: 2700.0
+  return_reserve_s: 240.0
   replan_interval_s: 1.0
-  poi_window_s: 300.0          # stay out until 300 s so the operator can drop new PoIs
+
+# The final scheduled site is near the forest entrance to allow a connected return.
 pois:
-  - {id: P1, pos_m: [80.0, -25.0], reported_m: [74.0, -20.0], priority: 2, survey_s: 15.0, appear_s: 0.0}
-  - {id: P2, pos_m: [78.0, 35.0], reported_m: [84.0, 30.0], priority: 2, survey_s: 15.0, appear_s: 0.0}
-  - {id: P3, pos_m: [150.0, -10.0], reported_m: [146.0, -4.0], priority: 3, survey_s: 15.0, appear_s: 0.0}
-  - {id: P4, pos_m: [155.0, -45.0], reported_m: [151.0, -41.0], priority: 2, survey_s: 15.0, appear_s: 45.0}
+  - {id: FINAL, pos_m: [-223, -20], reported_m: [-220, -17], priority: 3, survey_s: 20, appear_s: 2280}
+
+targets:
+  require_nominal_coverage: true
+  count: 9
+  at_start: 2
+  appear_window_s: [30.0, 1620.0]
+  min_separation_m: 15.0
+  min_tree_m: 6.0
+  priority: [1, 3]
+  survey_s: 20.0
+  report_offset_m: [3.0, 8.0]
+  inset_m: 15.0
+  prefix: T
+
 pass:
-  all_landed: true
-  pad_error_m: 2.5
-  max_speed_mps: 5.5
-  min_separation_m: 20.0
-  pois_completed: all
-  pois_detected: all
-  reports_at_gcs: all
-  geolocation_error_m: 3.0
-  connected_report_latency_s: 10.0
-  relayed_reports_min: 1
-  relays_on_station_min: 1
-  max_report_hops: 3
+  clean_unicast_pdr_min: 1.0
   single_owner: true
-  comm_range_limit: true
-  disturbances_handled: if_any # every operator injection handled; a clean run passes too
+  all_landed: true
+  allow_failure_of: injected
+  pad_error_m: 3.0
+  max_speed_mps: 11.0          # Q12: 10 m/s recommended, measured on Gazebo ground truth
+  max_alt_m: 100.0
+  min_separation_m: 20.0
+  endurance_respected: true    # Q7: nobody flies past its own endurance
+  comm_range_limit: true       # Q13: no link used beyond 100 m
+  pois_detected: all           # Q14: found by camera, not by knowing where they were
+  pois_completed: all
+  geolocation_error_m: 4.0
+  reports_at_gcs: all
+  connected_report_latency_s: 10.0  # Q23, measured end to end over the live mesh
+  all_reports_relayed: true
+  relays_on_station_min: 1
+  max_report_hops: 4         # the report log counts forwards only
+  disturbances_handled: if_any # every console injection handled; a clean run passes too

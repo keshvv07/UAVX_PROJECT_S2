@@ -75,10 +75,10 @@ bash run_level.sh gc1
 
 When it starts, open **http://localhost:8089** in a browser.
 
-**4. Try a shorter run**
+**4. Run the five-UAV forest or an earlier level**
 
 ```bash
-bash run_level.sh 5            # fast two-UAV relay check
+bash run_level.sh 05           # five UAVs, original 500 m forest
 bash run_level.sh 4 --gui      # an earlier level, with the Gazebo window open
 ```
 
@@ -105,7 +105,7 @@ flowchart TD
     L2["Level 2 : camera<br/>finds and geolocates ground targets"]
     L3["Level 3 : companion computer<br/>GCS tasking and reporting over the radio"]
     L4["Level 4 : two UAVs<br/>communication, a UAV failure and task re-allocation"]
-    L5["Level 5 : connected relay chain<br/>survey and recovery legs remain inside relay coverage"]
+    L5["Level 05 · Five UAVs<br/>500 m forest and GCS camera detection"]
     GC1["gc1 : the 1 km forest mission<br/>14 UAVs, a live chain for T10, area coverage<br/>and console-controlled disturbances"]
     L0 --> L1 --> L2 --> L3 --> L4 --> L5 --> GC1
     style GC1 stroke-width:3px

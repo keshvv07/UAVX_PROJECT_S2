@@ -49,10 +49,11 @@ class Clock:
             nanoseconds = int(bus.t * 1e9)
 
             def to_msg(self):
-                class S:
-                    sec = int(bus.t)
-                    nanosec = int((bus.t % 1) * 1e9)
-                return S()
+                try:
+                    from builtin_interfaces.msg import Time
+                except ImportError:
+                    Time = types.SimpleNamespace
+                return Time(sec=int(bus.t), nanosec=int((bus.t % 1) * 1e9))
         return T()
 
 

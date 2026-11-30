@@ -37,6 +37,8 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from ..common import EVENT_QOS, LATCHED_QOS, EventBus, dumps, load_scenario, now_s, spin
+from ..relay_plan import LIVE, RelayPlanner, RelayParams
+from ..radio_model import load_radio_params
 from ..world_map import WorldMap
 
 READY_STATES = {"READY", "ARMING", "TAKEOFF", "NAVIGATE", "SURVEY", "HOLD", "MOVE", "RETURN", "LANDING"}
@@ -68,6 +70,10 @@ class ScenarioManager(Node):
                 seed = random.SystemRandom().randint(1, 99999)
         self.seed = int(seed)
         self.rng = random.Random(self.seed)
+        if self.sc["mission"].get("detection_at_gcs"):
+            self.relay = RelayPlanner(load_radio_params(self.sc), RelayParams(**self.sc["relay"]), self.map)
+            self.mast = tuple(self.sc["gcs"]["position_m"])
+            self.relay.set_gcs(self.mast)
         self._draw_targets()
         self.pending_pois = sorted(self.sc["pois"], key=lambda p: p["appear_s"])
         for stale in ("disturbances", "hidden_disturbances"):
@@ -125,24 +131,39 @@ class ScenarioManager(Node):
         offset = spec.get("report_offset_m", [3.0, 8.0])
         prefix = str(spec.get("prefix", "T"))
 
+        require_coverage = spec.get("require_nominal_coverage", False)
+        if require_coverage:
+            for poi in self.sc["pois"]:
+                if not self._site_in_coverage(poi):
+                    raise ValueError(f"Fixed site {poi['id']} is outside nominal relay coverage")
+
         taken = [p["pos_m"] for p in self.sc["pois"]]
         made = []
         for i in range(count):
-            pos = None
-            if self.map is not None:
-                pos = self.map.ground_free_point(rng, region, min_tree, taken, sep)
-            if pos is None:
-                pos = [round(rng.uniform(region[0], region[2]), 1), round(rng.uniform(region[1], region[3]), 1)]
+            pid = f"{prefix}{i + 1}"
+            for _ in range(500 if require_coverage else 1):
+                pos = self.map.ground_free_point(rng, region, min_tree, taken, sep) if self.map else None
+                if pos is None:
+                    if require_coverage:
+                        raise ValueError(f"No clear ground remains for {pid} inside the target region")
+                    pos = [round(rng.uniform(region[0], region[2]), 1),
+                           round(rng.uniform(region[1], region[3]), 1)]
+                ang, off = rng.uniform(0, 6.283), rng.uniform(float(offset[0]), float(offset[1]))
+                reported = [round(pos[0] + off * math.cos(ang), 1), round(pos[1] + off * math.sin(ang), 1)]
+                site = {"id": pid, "pos_m": pos, "reported_m": reported}
+                if not require_coverage or self._site_in_coverage(site):
+                    break
+            else:
+                raise ValueError(f"Could not place {pid} inside nominal relay coverage for seed {self.seed}")
             taken.append(pos)
-            ang, off = rng.uniform(0, 6.283), rng.uniform(float(offset[0]), float(offset[1]))
             appear = 0.0 if i < at_start else round(rng.uniform(float(window[0]), float(window[1])), 1)
-            made.append({"id": f"{prefix}{i + 1}", "pos_m": pos,
-                         "reported_m": [round(pos[0] + off * math.cos(ang), 1),
-                                        round(pos[1] + off * math.sin(ang), 1)],
-                         "priority": rng.randint(int(pri[0]), int(pri[1])) if isinstance(pri, list) else int(pri),
+            made.append({**site, "priority": rng.randint(int(pri[0]), int(pri[1])) if isinstance(pri, list) else int(pri),
                          "survey_s": survey_s, "appear_s": appear})
         self.sc["pois"].extend(made)
         self.sc["pois"].sort(key=lambda p: p["appear_s"])
+        if self.sc["mission"].get("detection_at_gcs"):
+            for poi in self.sc["pois"]:
+                poi["coverable"] = self._coverable(poi)
         path = os.path.join(self.run_dir, "target_field.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump({"seed": self.seed if seed is None else int(seed), "targets": self.sc["pois"]}, fh, indent=2)
@@ -210,6 +231,15 @@ class ScenarioManager(Node):
             time.sleep(2.0)
         self.get_logger().error(f"could not spawn PoI marker {poi['id']}")
 
+    def _site_in_coverage(self, poi):
+        return self._coverable(poi) and self._coverable({"id": poi["id"], "pos_m": poi["pos_m"]})
+
+    def _coverable(self, poi):
+        logic = self.sc["gcs_logic"]
+        budget = min(logic["max_relays"], len(self.sc["uavs"]) - 1)
+        point = (*poi.get("reported_m", poi["pos_m"]), logic["survey_alt_m"])
+        return self.relay.decide(poi["id"], self.mast, point, budget).mode == LIVE
+
     def _appear(self, poi: dict) -> None:
         if poi["id"] not in self.spawned:
             threading.Thread(target=self._spawn_marker, args=(poi,), daemon=True).start()
@@ -218,9 +248,13 @@ class ScenarioManager(Node):
         self.appeared[poi["id"]] = poi
         msg = String()
         msg.data = dumps(body)
-        self.poi_pub.publish(msg)
+        coverable = poi.get("coverable", True)
+        if "coverable" not in poi and self.sc["mission"].get("detection_at_gcs"):
+            coverable = self._coverable(poi)
+        if coverable:
+            self.poi_pub.publish(msg)
         self.events.emit("POI_APPEARED", poi_id=poi["id"], true_pos=poi["pos_m"], reported=body["reported_m"],
-                         priority=poi["priority"], mission_t=round(self._mission_t(), 1))
+                         priority=poi["priority"], coverable=coverable, mission_t=round(self._mission_t(), 1))
 
     # ---------------------------------------------------------------- disturbances
     def _on_request(self, msg: String) -> None:
@@ -252,13 +286,13 @@ class ScenarioManager(Node):
                     self.get_logger().warn(f"{kind}: {ev['target']} is the last healthy UAV - skipped")
                     return
                 self.removed.add(ev["target"])
+        if kind == "new_poi" and not ev.get("id"):
+            self.console_poi_count += 1
+            ev["id"] = f"E{self.console_poi_count}"
         self.events.emit("DISTURBANCE", kind=kind,
                          mission_t=round(self._mission_t(), 1) if self.t0 else None,
                          **{k: v for k, v in ev.items() if k != "type"})
         if kind == "new_poi":
-            if not ev.get("id"):
-                self.console_poi_count += 1
-                ev["id"] = f"E{self.console_poi_count}"
             if not ev.get("reported_m"):
                 # a field report is never exact: offset it like the scenario's own PoIs
                 ang, off = self.rng.uniform(0, 6.283), self.rng.uniform(3.0, 8.0)

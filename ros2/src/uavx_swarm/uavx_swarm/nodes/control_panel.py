@@ -78,6 +78,8 @@ class ControlPanel(Node):
         self.radio_stats: dict = {}
         self.pois: dict[str, dict] = {}
         self.log: list[dict] = []
+        self.relay_slots = {}
+        self.relay_changes = []
         self.t0 = None
         self.injections = 0
         self._lock = threading.Lock()
@@ -87,7 +89,8 @@ class ControlPanel(Node):
             self.create_subscription(String, f"/{uid}/companion/status",
                                      lambda m, u=uid: self._on_status(u, m), EVENT_QOS)
         self.create_subscription(String, "/uavx/events", self._on_event, EVENT_QOS)
-        self.create_subscription(String, "/scenario/poi", self._on_poi, EVENT_QOS)
+        if not self.sc["mission"].get("detection_at_gcs"):
+            self.create_subscription(String, "/scenario/poi", self._on_poi, EVENT_QOS)
         self.create_subscription(String, "/scenario/clock", self._on_clock, LATCHED_QOS)
         self.create_subscription(String, "/radio/stats", self._on_radio_stats, EVENT_QOS)
         try:
@@ -146,6 +149,23 @@ class ControlPanel(Node):
         except ValueError:
             return
         with self._lock:
+            if ev.get("type") == "POI_VISIBILITY":
+                if ev["visible"]:
+                    self.pois.setdefault(ev["poi_id"], {"id": ev["poi_id"], "pos": ev["pos"],
+                                         "priority": ev["priority"], "status": "PENDING",
+                                         "latency_s": None, "hops": None})
+                else:
+                    self.pois.pop(ev["poi_id"], None)
+                return
+            if ev.get("type") == "POI_APPEARED" and self.sc["mission"].get("detection_at_gcs"):
+                return
+            if ev.get("type") in ("RELAY_ASSIGNED", "RELAY_REALLOCATED", "RELAY_RELEASED") and "station" in ev:
+                if ev["uav"]:
+                    self.relay_slots[ev["station"]] = ev
+                else:
+                    self.relay_slots.pop(ev["station"], None)
+                self.relay_changes.append(ev)
+                del self.relay_changes[:-8]
             self.log.append(ev)
             del self.log[:-MAX_EVENTS]
             poi = self.pois.get(ev.get("poi_id") or "")
@@ -178,12 +198,15 @@ class ControlPanel(Node):
                 "links": list(self.links),
                 "pois": list(self.pois.values()),
                 "radio": self.radio_stats,
-                "chain": chain,
+                "chain": chain if self.relay_slots or not self.sc["mission"].get("detection_at_gcs") else None,
+                "relay_slots": list(self.relay_slots.values()),
+                "relay_changes": list(self.relay_changes),
                 "area": area,
                 "geofence": list(self.map.geofence) if self.map else None,
                 "trees": self.map.canopy.count if self.map else 0,
                 "scenario": {"name": self.sc.get("name"), "level": self.sc.get("level"),
                              "duration_s": self.sc.get("duration_s"), "map": self.sc.get("map")},
+                "forest_console": bool(self.sc["mission"].get("detection_at_gcs")),
                 "injections": self.injections,
                 "events": self.log[-80:],
             }
@@ -329,6 +352,7 @@ PAGE = r"""<!doctype html>
 <main>
   <div style="display:flex;flex-direction:column;gap:12px">
     <section><h2>Search area</h2><canvas id="map" width="900" height="640"></canvas></section>
+    <section id="relay_section" hidden><h2>Relay changes</h2><div id="relay_changes" style="white-space:pre-line"></div></section>
     <section><h2>Fleet</h2>
       <table><thead><tr><th>UAV</th><th>state</th><th>role</th><th>batt</th><th>route</th>
       <th>buf</th><th>sweep</th><th></th></tr></thead><tbody id="fleet"></tbody></table>
@@ -465,10 +489,18 @@ function draw(){
     cx.fillStyle = "#bc8cff"; cx.font = "10px sans-serif";
     cx.fillText("jamming", X(j.center_m[0])+4, Y(j.center_m[1])-4);
   });
-  const ch = S.chain;
-  if (ch && ch.points) ch.points.forEach(p => { if (!p) return;
-    cx.strokeStyle = "rgba(88,166,255,.6)"; cx.setLineDash([3,3]);
-    cx.beginPath(); cx.arc(X(p[0]), Y(p[1]), 5, 0, 7); cx.stroke(); cx.setLineDash([]); });
+  if (!S.forest_console && S.chain) {
+    for (const p of S.chain.points || []) {
+      cx.strokeStyle = "rgba(88,166,255,.6)"; cx.setLineDash([3,3]);
+      cx.beginPath(); cx.arc(X(p[0]), Y(p[1]), 5, 0, 7); cx.stroke(); cx.setLineDash([]);
+    }
+  }
+  for (const relay of S.relay_slots || []) {
+    const [x, y] = relay.point;
+    cx.strokeStyle = "#58a6ff"; cx.setLineDash([3,3]);
+    cx.beginPath(); cx.arc(X(x), Y(y), 6, 0, 7); cx.stroke(); cx.setLineDash([]);
+    cx.fillStyle = "#58a6ff"; cx.fillText(`R${relay.station} · ${relay.uav}`, X(x)+8, Y(y)+12);
+  }
   (S.pois||[]).forEach(p => {
     const done = p.status === "DONE", rep = p.status === "REPORTED";
     cx.fillStyle = done ? "#3fb950" : rep ? "#d29922" : "#f85149";
@@ -543,6 +575,11 @@ function logs(){
   if (near) el.scrollTop = el.scrollHeight;
 }
 function head(){
+  $("relay_section").hidden = !S.forest_console;
+  $("relay_changes").textContent = (S.relay_changes || []).map(e =>
+    `${e.t.toFixed(1)} s  R${e.station}  ${e.previous_uav || "vacant"} → ${e.uav || "vacant"}`
+    + (e.point ? `  (${e.point.map(v => v.toFixed(0)).join(", ")} m)` : "")
+  ).join("\n") || "No relay assignments yet";
   const sc = S.scenario || {};
   $("scn").textContent = `${sc.name||"-"} | map ${sc.map||"-"} | ${S.trees||0} trees`;
   $("clk").textContent = S.mission_t == null ? `sim t = ${S.sim_t}` : `mission t = ${S.mission_t} s`;

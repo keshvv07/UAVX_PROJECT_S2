@@ -27,6 +27,7 @@ from std_msgs.msg import String
 
 from ..common import EVENT_QOS, LATCHED_QOS, SENSOR_QOS, dist2, dist3, load_scenario, now_s
 from ..routing import reachable_nodes
+from ..forest_metrics import forest_scores, relay_history
 from ..world_map import WorldMap
 
 FINAL = {"LANDED", "FAILED", "DONE"}
@@ -66,6 +67,9 @@ class MissionMonitor(Node):
         self.min_sep = math.inf
         self.min_sep_pair = None
         self.collisions = 0
+        self.contact_pairs = set()
+        self.previous_tick = None
+        self.forest_scoring = bool(self.sc["mission"].get("detection_at_gcs"))
         self.fence_violations = 0
         self.fence_flags = set()
         self.t_first_airborne = None
@@ -177,6 +181,9 @@ class MissionMonitor(Node):
         if t <= 0.0 or self.done:
             return
         dt = 0.5
+        if self.forest_scoring and self.previous_tick is not None:
+            dt = max(0.0, t - self.previous_tick)
+        self.previous_tick = t
         reach = self._gcs_reachable() if self.use_radio else set(self.uavs)
         holders: dict[str, list] = {}
         for u, st in self.status.items():
@@ -247,11 +254,15 @@ class MissionMonitor(Node):
 
         states = [self.status.get(u, {}).get("state") for u in self.uavs]
         all_final = all(s in FINAL for s in states)
+        if not all_final:
+            self.t_last_final = None
         if all_final and self.t_first_airborne is not None:
             self.t_last_final = self.t_last_final or t
             if t - self.t_last_final > 3.0:
                 self._finish("all UAVs finished")
-        elif t > float(self.sc["duration_s"]):
+        elif (t - self.mission_t0 >= float(self.sc["duration_s"])
+              if self.mission_t0 is not None and self.sc["mission"].get("detection_at_gcs")
+              else t > float(self.sc["duration_s"])):
             self._finish("watchdog: duration_s reached")
 
     def _separation(self, uav: str):
@@ -272,8 +283,11 @@ class MissionMonitor(Node):
                 d = dist3(self.truth[a][:3], self.truth[b][:3])
                 if min(self.truth[a][2], self.truth[b][2]) >= 1.0 and d < self.min_sep:
                     self.min_sep, self.min_sep_pair = d, (a, b)
-                if d < 1.5 and (a, b) not in getattr(self, "_collided", set()):
-                    self._collided = getattr(self, "_collided", set()) | {(a, b)}
+                if d >= 1.5:
+                    if self.forest_scoring:
+                        self.contact_pairs.discard((a, b))
+                elif (a, b) not in self.contact_pairs:
+                    self.contact_pairs.add((a, b))
                     self.collisions += 1
                     self._emit("COLLISION", pair=[a, b], distance_m=round(d, 2))
 
@@ -291,9 +305,15 @@ class MissionMonitor(Node):
         """The scenario's PoIs plus every PoI that appeared during the run (hidden ones)."""
         pois = {p["id"]: {"id": p["id"], "pos_m": p["pos_m"], "priority": p["priority"], "hidden": False}
                 for p in self.sc["pois"]}
+        manifest = os.path.join(self.run_dir, "target_field.json")
+        if self.sc["mission"].get("detection_at_gcs") and os.path.isfile(manifest):
+            with open(manifest, encoding="utf8") as fh:
+                for p in json.load(fh)["targets"]:
+                    pois[p["id"]] = p
         for e in self._ev("POI_APPEARED"):
-            pois.setdefault(e["poi_id"], {"id": e["poi_id"], "pos_m": e["true_pos"],
+            p = pois.setdefault(e["poi_id"], {"id": e["poi_id"], "pos_m": e["true_pos"],
                                           "priority": e.get("priority", 1), "hidden": True})
+            p["coverable"] = e.get("coverable", True)
         return list(pois.values())
 
     def _metrics(self) -> dict:
@@ -319,6 +339,9 @@ class MissionMonitor(Node):
                     if self.airborne_s[u] > 0 else None
             # Q42: battery consumption and flight endurance, per UAV, from its own status
             endurance = st.get("endurance_min")
+            flights = [e["flight_s"] for e in landed if e.get("flight_s") is not None]
+            if st.get("flight_s") is not None:
+                flights.append(st["flight_s"])
             used = None if st.get("batt") is None else round(100.0 - float(st["batt"]), 1)
             m["uavs"][u].update(
                 endurance_min=endurance,
@@ -326,8 +349,8 @@ class MissionMonitor(Node):
                 battery_pct_per_min=round(used / (self.airborne_s[u] / 60.0), 2)
                 if used is not None and self.airborne_s[u] > 30 else None,
                 flight_time_s=st.get("flight_s"),
-                endurance_margin_s=None if endurance is None or st.get("flight_s") is None
-                else round(endurance * 60.0 - float(st["flight_s"]), 1),
+                endurance_margin_s=None if endurance is None or not flights
+                else round(endurance * 60.0 - (max(flights) if self.forest_scoring else flights[-1]), 1),
                 role=st.get("role"), recharges=st.get("recharges", 0),
                 frames_forwarded=st.get("forwarded", 0),
                 sweep=st.get("sweep"))
@@ -354,7 +377,9 @@ class MissionMonitor(Node):
                 "priority": p["priority"],
                 "hidden": p.get("hidden", False),
                 "true_pos_m": p["pos_m"],
-                "detected_by": det[0]["src"] if det else None,
+                "coverable": p.get("coverable", True),
+                "detector": det[0]["src"] if det else None,
+                "detected_by": det[0].get("uav", det[0]["src"]) if det else None,
                 "detected_t": det[0]["t"] if det else None,
                 "geolocation_error_m": err,
                 "surveyed": any(e.get("outcome") == "surveyed" for e in done),
@@ -369,6 +394,8 @@ class MissionMonitor(Node):
             m["mission_completion_rate"] = round(
                 sum(1 for v in pois.values() if v["surveyed"] or v["completed_at_gcs"]) / len(pois), 3)
             m["priority_weighted_score"] = round(done_w / sum(p["priority"] for p in truth.values()), 3)
+        if self.sc["mission"].get("detection_at_gcs"):
+            m.update(forest_scores(pois, self.gcs_id))
         done_events = self._ev("TASK_DONE")
         if done_events and self.t_first_airborne:
             m["mission_completion_time_s"] = round(max(e["t"] for e in done_events) - self.t_first_airborne, 1)
@@ -384,6 +411,9 @@ class MissionMonitor(Node):
             "duration_s": None if self.mission_t0 is None else round(now_s(self) - self.mission_t0, 1),
             "work_duration_s": None if (self.mission_t0 is None or last_done is None)
             else round(last_done - self.mission_t0, 1)}
+        if self.mission_t0 is not None:
+            landings = [e["t"] - self.mission_t0 for e in self._ev("LANDED")]
+            m["mission"]["last_landing_s"] = max(landings, default=None)
         m["images_saved"] = len([f for f in os.listdir(os.path.join(self.run_dir, "images"))]) \
             if os.path.isdir(os.path.join(self.run_dir, "images")) else 0
         m["coverage"] = self._coverage_metrics()
@@ -442,6 +472,8 @@ class MissionMonitor(Node):
             a["modes"] = {mode: sum(1 for e in chains if e.get("mode") == mode)
                           for mode in sorted({e.get("mode") for e in chains if e.get("mode")})}
             a["relays_needed_max"] = max((e.get("needed") or 0) for e in chains)
+        if self.forest_scoring:
+            a.update(relay_history(self.events, self.gcs_id))
         a["relay_assignments"] = len(self._ev("RELAY_ASSIGNED"))
         a["relay_releases"] = len(self._ev("RELAY_RELEASED"))
         a["relays_on_station"] = [{"uav": e["src"], "t": round(e["t"], 1), "point": e.get("point")}
@@ -476,8 +508,14 @@ class MissionMonitor(Node):
                                      "max": round(max(rep), 2) if rep else None,
                                      "within_10s": sum(1 for r in rep if r <= 10.0), "count": len(rep)}
         air = sum(self.airborne_s.values())
-        c["connectivity_availability"] = round(sum(self.connected_s.values()) / air, 3) if air else None
-        c["communication_downtime_s"] = {u: round(self.airborne_s[u] - self.connected_s[u], 1) for u in self.uavs}
+        c["direct_link_availability"] = round(sum(self.connected_s.values()) / air, 3) if air else None
+        counts = self.radio_stats.get("unicast", {})
+        c["unicast_frames"] = counts
+        c["unicast_pdr"] = counts["delivered"] / counts["tx"] if counts.get("tx") else None
+        c["clean_unicast_pdr"] = counts["clean_delivered"] / counts["clean_tx"] if counts.get("clean_tx") else None
+        up = self.route_s if self.forest_scoring else self.connected_s
+        c["connectivity_availability"] = round(sum(up.values()) / air, 3) if air else None
+        c["communication_downtime_s"] = {u: round(self.airborne_s[u] - up[u], 1) for u in self.uavs}
         c["link_lost_events"] = len(self._ev("LINK_LOST"))
         # Q42: the communication range actually used between UAVs, and the organisers' limit
         if self.uav_link_d:
@@ -541,7 +579,8 @@ class MissionMonitor(Node):
             dur = float(d.get("duration_s") or 0.0)
             row = {"t": t, "mission_t": d.get("mission_t"), "type": kind, "target": target,
                    "hidden": bool(d.get("hidden")), "handled": True}
-            later = [e for e in self.events if e.get("t", 0) >= t]
+            end = min((ev["t"] for ev in self._ev("DISTURBANCE") if ev["t"] > t), default=now_s(self))
+            later = sorted((e for e in self.events if e.get("t", 0) >= t), key=lambda e: e["t"])
             if kind == "uav_failure":
                 lost = next((e for e in later if e["type"] == "UAV_DECLARED_LOST" and e.get("uav") == target), None)
                 realloc = next((e for e in later if e["type"] == "REALLOCATED" and e.get("lost") == target), None)
@@ -562,7 +601,7 @@ class MissionMonitor(Node):
                            landed_battery_pct=landed.get("battery_pct") if landed else None,
                            response="returned to recharge, released PoIs re-allocated")
                 row["handled"] = rth is not None and landed is not None
-            elif kind == "comm_outage":
+            elif kind == "comm_outage" and not self.forest_scoring:
                 in_contact = self._link_at(target, t)
                 window = [e for e in later if e["t"] <= t + dur + 15.0 and e["src"] == target]
                 down = next((e for e in window if e["type"] == "LINK_LOST"), None)
@@ -577,7 +616,24 @@ class MissionMonitor(Node):
                 # handled = the link came back and nobody was written off; an outage that hits a
                 # UAV already out of range changes nothing it could react to
                 row["handled"] = not false_lost and (up is not None or not in_contact)
-            elif kind in ("packet_loss", "jamming"):
+            elif kind == "comm_outage":
+                affected = set(self.uavs) if target == "*" else {target}
+                drops = [e for e in later if e["type"] == "ROUTE_DOWN" and e["src"] in affected
+                         and e["t"] <= min(t + dur + fail_timeout, end)]
+                recoveries = {}
+                for drop in drops:
+                    uid = drop["src"]
+                    up = next((e for e in later if e["type"] == "ROUTE_UP" and e["src"] == uid
+                               and drop["t"] <= e["t"] < end), None)
+                    recoveries[uid] = round(up["t"] - drop["t"], 2) if up else None
+                false_lost = any(e["type"] == "UAV_DECLARED_LOST" and e.get("uav") in affected
+                                 and e["t"] <= min(t + dur + fail_timeout, end) for e in later)
+                row.update(route_recovery_s=recoveries, declared_lost=false_lost,
+                           detection_s=round(drops[0]["t"] - t, 2) if drops else None,
+                           recovery_s=max((v for v in recoveries.values() if v is not None), default=None),
+                           response="monitored multi-hop route restoration")
+                row["handled"] = not false_lost and all(v is not None for v in recoveries.values())
+            elif kind in ("packet_loss", "jamming", "ber"):
                 nodes = None if target in (None, "*") else {target}
                 row.update(pdr_during=self._pdr(frames, t, t + dur, nodes),
                            pdr_before=self._pdr(frames, max(0.0, t - 60.0), t, nodes),
@@ -595,6 +651,19 @@ class MissionMonitor(Node):
                            completed_s=round(done["t"] - t, 1) if done else None,
                            response="prioritised and re-planned")
                 row["handled"] = done is not None
+            if self.forest_scoring and kind in ("uav_failure", "comm_outage", "ber", "jamming", "packet_loss"):
+                after = [e for e in later if e["t"] < end]
+                row["observation_end_t"] = end
+                row["pois_completed_after"] = sorted({e["poi_id"] for e in after if e["type"] == "POI_COMPLETED"})
+                row["route_changes_after"] = sum(e["type"] == "ROUTE_CHANGED" for e in after)
+                row["relay_changes_after"] = sum(e["type"] == "RELAY_REALLOCATED" for e in after)
+                row["surviving_route_availability"] = {}
+                for uid, track in self.route_track.items():
+                    if kind == "uav_failure" and uid == target:
+                        continue
+                    samples = [up for ts, up in track if t <= ts < end]
+                    if samples:
+                        row["surviving_route_availability"][uid] = sum(samples) / len(samples)
             rows.append(row)
         return rows
 
@@ -639,12 +708,21 @@ class MissionMonitor(Node):
             check("no collision", m["collisions"] == 0, m["collisions"])
             if "min_separation_m" in p:
                 v = m["min_separation_m"]
-                check(f"min separation >= {p['min_separation_m']} m", v is not None and v >= p["min_separation_m"],
+                check(f"min separation >= {p['min_separation_m']} m", v is not None and self.min_sep >= p["min_separation_m"],
                       f"{v} m")
         if "waypoints_reached" in p:
             n = sum(1 for e in self._ev("TASK_DONE") if e.get("kind") == "waypoint")
             check("waypoints reached", n >= p["waypoints_reached"], f"{n}/{p['waypoints_reached']}")
         pois = m.get("pois", {})
+        if self.sc["mission"].get("detection_at_gcs"):
+            expected = len(self.sc["pois"]) + self.sc["targets"]["count"]
+            check("scheduled target field accounted for", len(pois) >= expected, f"{len(pois)} / {expected}")
+            check("all PoIs confirmed and completed at GCS", m["mission_completion_rate"] == 1.0,
+                  m["mission_completion_rate"])
+            landed = m["mission"].get("last_landing_s")
+            check("fleet landed within the mission deadline",
+                  landed is not None and landed <= self.sc["duration_s"]
+                  and all(m["uavs"][u]["final_state"] == "LANDED" for u in survivors), landed)
         if p.get("pois_detected") == "all":
             n = sum(1 for v in pois.values() if v["detected_by"])
             check("every PoI found by camera", n == len(pois), f"{n}/{len(pois)}")
@@ -695,6 +773,9 @@ class MissionMonitor(Node):
             d = m.get("autonomy", {}).get("failure_detection_s", [])
             check(f"failure detected within {p['failure_detection_max_s']} s", d and max(d) <= p["failure_detection_max_s"],
                   d or "not detected")
+        if "clean_unicast_pdr_min" in p:
+            v = m.get("communication", {}).get("clean_unicast_pdr")
+            check("clean addressed-hop packet delivery ratio", v is not None and v >= p["clean_unicast_pdr_min"], v)
         if "status_pdr_min" in p:
             v = m.get("communication", {}).get("status_pdr_uav_to_gcs")
             check(f"status PDR >= {p['status_pdr_min']}", v is not None and v >= p["status_pdr_min"], v)
@@ -714,6 +795,13 @@ class MissionMonitor(Node):
             check("every sector swept", total and n >= total, f"{n}/{total}")
         # ---------------------------------------------------- multi-hop
         rel = m.get("relay", {})
+        if p.get("all_reports_relayed"):
+            reports = self._ev("POI_RECEIVED", self.gcs_id)
+            forwarded = sum((e.get("hops") or 0) >= 1 for e in reports)
+            rejected = len(self._ev("UNRELAYED_IMAGE_REJECTED", self.gcs_id))
+            check("every received PoI report crossed a relay",
+                  bool(reports) and forwarded == len(reports) and rejected == 0,
+                  f"{forwarded}/{len(reports)} reports relayed, {rejected} direct images rejected")
         if "multi_hop_reports_min" in p:
             n = (rel.get("report_hops") or {}).get("multi_hop_reports", 0)
             check(f"reports delivered through a relay (>= {p['multi_hop_reports_min']})",
@@ -736,14 +824,18 @@ class MissionMonitor(Node):
         if self.use_radio:
             down = net["unexpected_route_down_s"]
             check("no airborne route loss unrelated to console impairments",
-                  net["airborne_s"] > 0.0 and down == 0.0,
+                  net["airborne_s"] > 0.0 and down == 0.0 and not self._ev("UNEXPECTED_ROUTE_LOSS"),
                   f"{down:.1f} disconnected UAV-seconds unrelated to console impairments")
         if p.get("single_owner"):
             bad = net.get("poi_owner_conflicts") or []
             check("no PoI flown by two UAVs at once", not bad,
                   "none" if not bad else ", ".join(f"{c['poi']}:{'+'.join(c['uavs'])}@{c['t']}" for c in bad))
         limit = p.get("connected_report_latency_s", p.get("live_report_latency_s"))
-        if limit is not None:
+        if limit is not None and self.sc["mission"].get("detection_at_gcs"):
+            lat = [v["report_latency_s"] for v in pois.values() if v["report_latency_s"] is not None]
+            check(f"camera capture to GCS detection <= {limit} s",
+                  len(lat) == len(pois) and bool(lat) and max(lat) <= limit, max(lat, default=None))
+        elif limit is not None:
             lat = [v["report_latency_s"] for v in pois.values()
                    if v["detected_t"] is not None and v["report_latency_s"] is not None
                    and self._route_at(v["detected_by"], v["detected_t"])]
@@ -847,7 +939,8 @@ class MissionMonitor(Node):
         ax.text(gx, gy, gz + 3, "GCS", fontsize=8)
         for pid, v in pois.items():
             x, y = v["true_pos_m"][:2]
-            ok_poi = v["surveyed"] or v["completed_at_gcs"]
+            ok_poi = (v["completed_at_gcs"] and v["detector"] == self.gcs_id
+                      if self.sc["mission"].get("detection_at_gcs") else v["surveyed"] or v["completed_at_gcs"])
             ax.scatter([x], [y], [0.5], marker="*" if v["hidden"] else "s", s=110 if v["hidden"] else 60,
                        c="magenta" if v["hidden"] else "red", edgecolors="k" if ok_poi else "none", depthshade=False)
             ax.text(x, y, 3, pid + ("" if ok_poi else " (missed)"), fontsize=8, color="darkred")

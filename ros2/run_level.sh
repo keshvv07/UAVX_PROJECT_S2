@@ -11,8 +11,9 @@
 # map2d.png and summary.json.
 set -uo pipefail
 
-LEVEL="${1:?usage: run_level.sh <0-4 | scenario name | scenario.yaml> [--gui] [--no-pov] [--seed N]}"
+LEVEL="${1:?usage: run_level.sh <0-5 | scenario name | scenario.yaml> [--gui] [--no-pov] [--seed N]}"
 shift
+case "$LEVEL" in 05|level05) LEVEL=5 ;; esac
 GUI=false
 POV=true
 SEED=-1

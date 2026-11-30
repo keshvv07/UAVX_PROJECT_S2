@@ -6,7 +6,7 @@ import math
 
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import BatteryState
+from sensor_msgs.msg import BatteryState, CameraInfo, Image
 from std_msgs.msg import String
 from uavx_interfaces.msg import NetworkState, PoiDetection, RadioPacket
 
@@ -150,7 +150,14 @@ class Companion(Node):
         self.hold_point = None
         self.leash_pos = None
 
-        self.create_subscription(PoiDetection, f"/{self.id}/poi_detections", self._on_detection, SENSOR_QOS)
+        if self.sc["mission"].get("detection_at_gcs"):
+            self.camera_info = None
+            self.last_image_t = -math.inf
+            self.create_subscription(CameraInfo, f"/{self.id}/camera/camera_info",
+                                     self._on_camera_info, SENSOR_QOS)
+            self.create_subscription(Image, f"/{self.id}/camera/image", self._send_survey_image, SENSOR_QOS)
+        else:
+            self.create_subscription(PoiDetection, f"/{self.id}/poi_detections", self._on_detection, SENSOR_QOS)
         self.create_subscription(String, "/scenario/inject", self._on_inject, EVENT_QOS)
         self.status_pub = self.create_publisher(String, f"/{self.id}/companion/status", EVENT_QOS)
         self.batt_pub = self.create_publisher(BatteryState, f"/{self.id}/battery_sim", SENSOR_QOS)
@@ -550,6 +557,8 @@ class Companion(Node):
         if now_s(self) - self.recharge_t < float(rc.get("pad_s", 60.0)):
             return
         self.recharges += 1
+        if self.sc["mission"].get("detection_at_gcs"):
+            self.flight_s = 0.0
         self.battery.reset(float(rc.get("to_pct", 100.0)))
         self.return_reason = ""
         self.was_airborne = False
@@ -631,7 +640,8 @@ class Companion(Node):
             self.events.emit("ROUTE_DOWN", buffered=self.radio.pending)
 
     def _update_link(self, t: float) -> None:
-        ok = (t - self.last_gcs_hb) < self.cfg["lost_link_s"]
+        ok = (self._connected() if self.sc["mission"].get("detection_at_gcs")
+              else (t - self.last_gcs_hb) < self.cfg["lost_link_s"])
         if ok != self.link_ok:
             if ok:
                 down = None if self.link_lost_t is None else round(t - self.link_lost_t, 1)
@@ -652,6 +662,8 @@ class Companion(Node):
             route = payload.get("route") or {}
             cost = float(route["cost"]) if route.get("cost") is not None else math.inf
             self.route.on_advert(pkt.src, cost, route.get("next_hop", ""), int(route.get("hops", 0)), now_s(self))
+        elif pkt.kind == "POI_CONFIRMED" and pkt.src == self.gcs_id:
+            self.reported[payload["poi_id"]] = payload
         elif pkt.kind == "TASKS" and pkt.src == self.gcs_id:
             self._apply_tasks(payload, packet_age_s(self, pkt))
 
@@ -726,6 +738,37 @@ class Companion(Node):
         return "IDLE"
 
     # ================================================================ detections / injection
+    def _on_camera_info(self, msg):
+        self.camera_info = [msg.k[0], msg.k[4], msg.k[2], msg.k[5]]
+
+    def _send_survey_image(self, msg):
+        task = self.current
+        if (self.state != "SURVEY" or not task or task["id"] in self.reported or not self._connected()
+                or self.camera_info is None or self.ap.pose is None):
+            return
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if stamp < self.state_t or stamp - self.last_image_t < 2.0:
+            return
+        import base64
+        import cv2
+        import numpy as np
+        q = self.ap.pose.pose.orientation
+        if q.x * q.x + q.y * q.y > math.sin(math.radians(6)) ** 2:
+            return
+        if msg.encoding not in ("rgb8", "bgr8"):
+            return
+        pixels = np.frombuffer(bytes(msg.data), dtype=np.uint8).reshape(msg.height, msg.step)
+        frame = pixels[:, :msg.width * 3].reshape(msg.height, msg.width, 3)
+        if msg.encoding == "rgb8":
+            frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            self.last_image_t = stamp
+            self.radio.send(self.gcs_id, "SURVEY_IMAGE", {
+                "poi_id": task["id"], "capture_t": stamp, "pos": list(self._pos()),
+                "yaw": self.ap.yaw, "intrinsics": self.camera_info,
+                "jpeg": base64.b64encode(jpeg).decode("ascii")})
+
     def _on_detection(self, det: PoiDetection) -> None:
         task = self.current
         scanning = self.state == "MOVE" and task and task.get("scan")
