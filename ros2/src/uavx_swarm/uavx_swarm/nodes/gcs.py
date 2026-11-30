@@ -1,7 +1,9 @@
 """Ground station: survey assignments and guarded movement over the emulated mesh."""
 from __future__ import annotations
 
+import base64
 import json
+import os
 
 import rclpy
 from rclpy.node import Node
@@ -48,6 +50,9 @@ class Gcs(Node):
                                   "version": 0, "acked_version": 0, "recall_sent": False,
                                   "role": "IDLE", "status_t": -float("inf"), "tasks": None}
         self.pois: dict[str, dict] = {}
+        self.relay_budget = None
+        self.relay_slots = {}
+        self.confirmed_images = {}
         self.sightings: dict[str, str] = {}      # sighting id -> PoI id it was matched to
         self.t0 = None
         self.recovery_pending: list[dict] = []
@@ -85,8 +90,7 @@ class Gcs(Node):
         self.create_timer(0.2, self.radio.tick)
         self.create_timer(1.0, self._supervise)
         self.get_logger().info(
-            f"GCS at {self.pos}: watchdog {self.cfg['fail_timeout_s']} s, emergency priority >= "
-            f"{self.cfg['emergency_priority']}, {len(self.sectors)} sectors, "
+            f"GCS at {self.pos}: watchdog {self.cfg['fail_timeout_s']} s, {len(self.sectors)} sectors, "
             f"relay hop {self.relay.hop_m:.0f} m (first {self.relay.gcs_hop_m:.0f} m)")
 
     # ---------------------------------------------------------------- scenario feed
@@ -162,12 +166,15 @@ class Gcs(Node):
             if (pkt.final_dst or pkt.dst) == "*":
                 self.route.on_advert(pkt.src, float(route["cost"]) if route.get("cost") is not None else float("inf"), route.get("next_hop", ""),
                                      int(route.get("hops", 0)), t)
-        elif pkt.kind == "POI_REPORT":
+        elif pkt.kind == "SURVEY_IMAGE" and self.sc["mission"].get("detection_at_gcs"):
+            self._inspect_image(u, pkt, payload, t)
+        elif pkt.kind == "POI_REPORT" and not self.sc["mission"].get("detection_at_gcs"):
             self._on_report(u, pkt, payload, t)
         elif pkt.kind == "TASK_DONE":
             pid = self.sightings.get(payload.get("poi_id"), payload.get("poi_id"))
             outcome = payload.get("outcome")
-            if outcome == "surveyed":
+            if outcome == "surveyed" and (not self.sc["mission"].get("detection_at_gcs")
+                                          or self.confirmed_images.get(pid) == u["id"]):
                 self._mark_done(pid, u["id"], outcome)
             elif outcome == "not_found" and pid in self.pois and self.pois[pid]["status"] != "DONE":
                 self.pois[pid]["status"], self.pois[pid]["owner"] = "UNFOUND", None
@@ -177,6 +184,40 @@ class Gcs(Node):
             self.events.emit("UAV_READY_AGAIN", uav=u["id"], cycle=payload.get("cycle"),
                              battery=payload.get("battery"))
             self.dirty = True
+
+    def _inspect_image(self, u, pkt, image, t):
+        import cv2
+        import numpy as np
+        from ..camera_vision import locate_markers
+
+        pid = image["poi_id"]
+        if self.sc["pass"].get("all_reports_relayed") and pkt.hops < 1:
+            self.events.emit("UNRELAYED_IMAGE_REJECTED", poi_id=pid, uav=u["id"])
+            return
+        poi = self.pois.get(pid)
+        if not poi or poi["owner"] != u["id"] or self.confirmed_images.get(pid) == u["id"]:
+            return
+        data = base64.b64decode(image["jpeg"])
+        bgr = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None:
+            return
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        markers = locate_markers(rgb, image["intrinsics"], *image["pos"], image["yaw"])
+        marker = min(markers, key=lambda m: dist2(m, poi["pos"]), default=None)
+        if marker is None or dist2(marker, poi["pos"]) > 15.0:
+            return
+        estimate = [round(v, 2) for v in marker[:2]]
+        directory = os.path.join(self.get_parameter("run_dir").value, "images")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"{u['id']}_{image['capture_t']:.3f}.jpg")
+        with open(path, "wb") as fh:
+            fh.write(data)
+        report = {"poi_id": pid, "uav": u["id"], "estimate": estimate, "image": path,
+                  "detect_t": image["capture_t"], "found_while": "gcs_camera"}
+        self.confirmed_images[pid] = u["id"]
+        self.events.emit("POI_DETECTED", **report)
+        self._on_report(u, pkt, report, t)
+        self.radio.send(u["id"], "POI_CONFIRMED", {"poi_id": pid, "estimate": estimate}, reliable=True)
 
     def _on_report(self, u: dict, pkt: RadioPacket, payload: dict, t: float) -> None:
         """A find. It may be an announced PoI, or a sighting the swarm made on its own."""
@@ -250,7 +291,8 @@ class Gcs(Node):
         if self.t0 is None:
             return
         # Keep an initial high-priority target from being overtaken by the first sweep lane.
-        if any(p["appear_s"] == 0.0 and p["id"] not in self.pois for p in self.sc["pois"]):
+        if not self.sc["mission"].get("detection_at_gcs") and any(
+                p["appear_s"] == 0.0 and p["id"] not in self.pois for p in self.sc["pois"]):
             return
         for u in self.uavs.values():
             if u["last_seen"] is None or u["link"] == "LOST":
@@ -270,11 +312,26 @@ class Gcs(Node):
                 u["silent_since"] = u["last_seen"]
                 self.events.emit("UAV_OUT_OF_RANGE", uav=u["id"], silent_s=round(silent, 1), role=u["role"])
                 self.dirty = True
+        if self.sc["mission"].get("detection_at_gcs"):
+            self._update_coverage()
         self._maybe_recall()
         if self.dirty or t - self.last_plan_t >= float(self.cfg["replan_interval_s"]):
             self.dirty = False
             self.last_plan_t = t
             self._plan(t)
+
+    def _update_coverage(self):
+        budget = min(self.cfg["max_relays"], sum(u["link"] != "LOST" for u in self.uavs.values()) - 1)
+        for poi in self.pois.values():
+            if poi["status"] == "DONE" or (budget == self.relay_budget and "visible" in poi):
+                continue
+            target = (*poi["pos"], self.survey_alt)
+            visible = budget >= 0 and self.relay.decide(poi["id"], self.pos, target, budget).mode == "LIVE"
+            if visible != poi.get("visible"):
+                poi["visible"] = visible
+                self.events.emit("POI_VISIBILITY", poi_id=poi["id"], visible=visible,
+                                 pos=poi["pos"], priority=poi["priority"])
+        self.relay_budget = budget
 
     def _plan(self, t: float) -> None:
         fleet = []
@@ -287,8 +344,10 @@ class Gcs(Node):
                                  and t - u["status_t"] <= self.cfg["fail_timeout_s"],
                                  endurance_min=status.get("endurance_min")))
         pois = [PoiView(p["id"], tuple(p["pos"][:2]), p["priority"], p["survey_s"],
-                        p["status"], p["known_t"]) for p in self.pois.values()]
+                        p["status"], p["known_t"]) for p in self.pois.values() if p.get("visible", True)]
         plan = self.cplan.plan(t, fleet, pois, self.recall_reason)
+        if self.sc["mission"].get("detection_at_gcs"):
+            self._publish_relay_changes()
         for name, fields in plan.events:
             if name == "SECTOR_COVERED":
                 self.covered_sectors.add(fields["sector"])
@@ -319,6 +378,22 @@ class Gcs(Node):
                     self.events.emit("REALLOCATED", lost=rec["lost"], moved={pid: owner})
                     break
 
+    def _publish_relay_changes(self):
+        work = self.cplan.work
+        slots = {i: (uid, goal) for i, (uid, goal) in enumerate(
+            ((u, pt) for u, pt in work.goals.items() if u != work.surveyor), 1)} if work else {}
+        for slot in sorted(self.relay_slots.keys() | slots.keys()):
+            old, new = self.relay_slots.get(slot), slots.get(slot)
+            if old and new and old[0] == new[0] and dist2(old[1], new[1]) < 3.0:
+                slots[slot] = old
+                continue
+            if old != new:
+                kind = "RELAY_RELEASED" if not new else ("RELAY_REALLOCATED" if old else "RELAY_ASSIGNED")
+                self.events.emit(kind, station=slot, previous_uav=old[0] if old else None,
+                                 previous_point=old[1] if old else None, uav=new[0] if new else None,
+                                 point=new[1] if new else None, target=work.job.id if work else None)
+        self.relay_slots = slots
+
     def _send_tasks(self, u: dict, tasks: list) -> None:
         u["version"] += 1
         self.radio.cancel(lambda e: e["kind"] == "TASKS" and e["dst"] == u["id"])
@@ -330,7 +405,11 @@ class Gcs(Node):
         mt = self._mission_t()
         all_done = bool(self.pois) and all(p["status"] == "DONE" for p in self.pois.values())
         all_done = all_done and all(s.id in self.covered_sectors for s in self.sectors)
-        if (all_done and mt >= self.cfg["poi_window_s"]) or mt >= self.cfg["mission_time_s"]:
+        # Allow the final announcement to arrive on the next scenario tick.
+        recall_at = self.cfg["mission_time_s"] - self.cfg.get("return_reserve_s", 0.0)
+        final_announced = all(p["id"] in self.pois for p in self.sc["pois"]
+                              if p["appear_s"] == self.cfg["poi_window_s"])
+        if (all_done and final_announced and mt >= self.cfg["poi_window_s"]) or mt >= recall_at:
             self.recall_reason = "area covered and all PoIs done" if all_done else "mission time"
             self.events.emit("RECALL", reason=self.recall_reason, mission_t=round(mt, 1))
             self.dirty = True

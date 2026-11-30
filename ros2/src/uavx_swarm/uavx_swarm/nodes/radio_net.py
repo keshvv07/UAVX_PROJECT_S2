@@ -71,6 +71,7 @@ class RadioNet(Node):
         self.jams: list[dict] = []
         self.queue: list = []                      # (deliver_t, counter, dst, packet)
         self.counter = 0
+        self.unicast = {"tx": 0, "delivered": 0, "clean_tx": 0, "clean_delivered": 0}
         self.stats: dict[str, dict] = {}
         self.latencies: list[float] = []
         self.hop_counts: list[int] = []
@@ -210,7 +211,7 @@ class RadioNet(Node):
                 up = chan >= p.link_down_pdr if was_up else chan >= p.link_up_pdr
                 pdr = delivery_pdr(chan, up, survive, console_impaired)
                 self.links[(a, b)] = {"chan": chan, "pdr": pdr, "up": up, "d": q.distance_m,
-                                      "snr": q.snr_db, "label": label, "ber": ber,
+                                      "snr": q.snr_db, "label": label, "console_impaired": console_impaired, "ber": ber,
                                       "extra": q.extra_loss_db, "lat": latency_ms(p, max(pdr, 0.05))}
                 ls = LinkState()
                 ls.a, ls.b = a, b
@@ -268,6 +269,12 @@ class RadioNet(Node):
                 heapq.heappush(self.queue, (t + lat / 1000.0, self.counter, dst, pkt))
                 st["delivered"] += 1
                 self.latencies.append(lat)
+            if pkt.dst != "*":
+                self.unicast["tx"] += 1
+                self.unicast["delivered"] += int(delivered)
+                if reason != "outage" and not (link and link["console_impaired"]):
+                    self.unicast["clean_tx"] += 1
+                    self.unicast["clean_delivered"] += int(delivered)
             self.csv.writerow([round(t, 3), hop_src, dst, pkt.final_dst or dst, pkt.kind, pkt.seq, pkt.msg_id,
                                pkt.attempt, pkt.hops, int(delivered), round(lat, 2), reason,
                                round(link["pdr"], 3) if link else "",
@@ -295,7 +302,7 @@ class RadioNet(Node):
     def _publish_stats(self) -> None:
         t = now_s(self)
         lat = sorted(self.latencies[-5000:])
-        body = {"links": self.stats,
+        body = {"links": self.stats, "unicast": self.unicast,
                 "latency_ms": {"mean": round(sum(lat) / len(lat), 2) if lat else None,
                                "p95": round(lat[int(0.95 * (len(lat) - 1))], 2) if lat else None,
                                "count": len(self.latencies)},

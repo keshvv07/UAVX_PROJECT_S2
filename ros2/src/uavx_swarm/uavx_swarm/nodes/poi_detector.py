@@ -27,6 +27,7 @@ from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from uavx_interfaces.msg import PoiDetection
 
 from ..ap_client import ArduPilotClient
+from ..camera_vision import locate_markers
 from ..common import EVENT_QOS, SENSOR_QOS, load_scenario, now_s, spin, uav_by_id
 
 
@@ -84,22 +85,7 @@ class PoiDetector(Node):
         if abs(roll) > self.max_tilt or abs(pitch) > self.max_tilt:
             return
         rgb = np.frombuffer(bytes(msg.data), dtype=np.uint8).reshape(msg.height, msg.width, 3)
-        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-        mask = cv2.inRange(hsv, (0, 120, 70), (10, 255, 255)) | cv2.inRange(hsv, (170, 120, 70), (180, 255, 255))
-        count, _, stats, centroids = cv2.connectedComponentsWithStats(mask)
-        fx, fy, cx, cy = self.K
-        yaw = self.ap.yaw
-        found = []
-        for i in range(1, count):
-            area = int(stats[i, cv2.CC_STAT_AREA])
-            if area < self.min_area:
-                continue
-            u, v = centroids[i]
-            fwd = -(v - cy) * height / fy
-            left = -(u - cx) * height / fx
-            east = e0 + fwd * math.cos(yaw) - left * math.sin(yaw)
-            north = n0 + fwd * math.sin(yaw) + left * math.cos(yaw)
-            found.append((east, north, area, u, v))
+        found = locate_markers(rgb, self.K, e0, n0, height, self.ap.yaw, self.min_area)
         if not found:
             return
         image_path = ""

@@ -130,11 +130,43 @@ The equivalent raw command is
 | **2** + camera | `2` | Three red PoI targets, each with a reported position 5 to 8 m off. The UAV flies to each one, the nadir camera finds the real target, `poi_detector` geolocates it and saves imagery | all 3 found, geolocation error 2.5 m or less (against the true target), imagery saved |
 | **3** + companion computer | `3` | One UAV surveys three PoIs within direct GCS coverage; the console can degrade its link | all three reports arrive and the route stays up outside radio impairments |
 | **4** two UAVs + communication | `4` | Two UAVs build a relay route for a remote PoI and return under coverage | all reports arrive, separation is maintained, and console disturbances are scored |
-| **5** Connected relay chain | `5` | One aircraft surveys the town while the other relays when needed; unreachable work is deferred | each PoI reported, a relay takes station and carries a report, and the route stays up outside radio impairments |
+| **5** Forest | `05` or `5` | Five UAVs on the original 500 m forest, with GCS camera detection | Reachable-PoI completion, priority score, packet delivery, latency, route availability, 20 m airborne separation and landing by minute 45 |
 
 Scenario files are plain YAML (`src/uavx_swarm/config/level*.yaml`). Copy one to make a new
 level, for example with more UAVs, or other PoIs, and run it with
 `bash ros2/run_level.sh path/to/my_level.yaml`.
+
+### Level 05 forest mission
+
+Run `bash ros2/run_level.sh 05 --seed 42` and open the local control console on port 8089.
+All ten scheduled sites lie inside nominal five-UAV relay coverage. The scenario checks
+both the marker and the reported survey position before accepting a placement. The GCS
+updates visibility after a declared loss or rejoin. Every received PoI report must
+record at least one relay forward for the mission to pass. Full
+target-field and exclusion records stay with the referee.
+
+Flight legs require a live route. An unexplained airborne route loss fails the run.
+The five UAVs fly assigned surveys and relay duties. At the survey site the UAV sends
+a calibrated camera image over the mesh. The GCS detects and geolocates the marker,
+saves the JPEG, and sends its confirmation. The radio models each JPEG as one
+application frame. Simulated latency does not estimate video streaming bandwidth.
+
+The final scheduled site appears at 38:00 on the mission clock. The GCS recalls
+the fleet after completing the work, or at 41:00 to reserve four minutes for landing.
+The referee checks the actual last landing against 45:00.
+
+In `summary.json`, mission completion is the fraction of all referee-recorded sites
+with a GCS detection, a received report and a GCS completion event. The weighted
+score divides the priority earned at those sites by the total priority of the field.
+Sites outside relay coverage remain in both denominators and are listed separately.
+
+The 2D console labels each planned relay station with its assigned UAV and lists
+recent changes. The final relay history includes old and new assignments, positions,
+and times to station. Deployment success measures the fraction of requested station
+assignments actually reached. Communication metrics report clean and overall
+addressed-hop PDR, simulated latency, routed connection availability and downtime.
+Disturbance rows include recovery, subsequent PoI completions and surviving UAV
+connectivity through the next injection or run end.
 
 ### Live relay coverage in every radio scenario
 

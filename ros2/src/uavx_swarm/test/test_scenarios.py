@@ -33,8 +33,8 @@ PASS_KEYS = {
     "images_saved", "reports_at_gcs", "disturbances_handled", "report_latency_s",
     "live_report_latency_s", "live_pois", "pois_completed",
     "reallocations_min", "max_lost_declarations", "failure_detection_max_s",
-    "status_pdr_min", "emergency_poi", "coverage_fraction_min", "sectors_covered",
-    "multi_hop_reports_min", "relays_on_station_min",
+    "clean_unicast_pdr_min", "status_pdr_min", "emergency_poi", "coverage_fraction_min", "sectors_covered",
+    "multi_hop_reports_min", "all_reports_relayed", "relays_on_station_min",
     "max_report_hops", "comm_range_limit", "endurance_respected",
     # connected-chain rules (policy: connected, Level 5)
     "connected_report_latency_s", "single_owner", "relayed_reports_min",
@@ -187,6 +187,32 @@ def test_gc1_honours_every_numeric_constraint(gc1):
     for u in gc1["uavs"]:
         far = max(math.dist(u["pad_m"][:2], (x, y)) for x in (x0, x1) for y in (y0, y1))
         assert gc1["ap_params"]["FENCE_RADIUS"] > far
+
+
+def test_level5_forest_mission_contract():
+    sc = load_scenario("level5")
+    world = WorldMap.for_scenario(sc)
+    logic = sc["gcs_logic"]
+    assert len(sc["uavs"]) == 5 and sc["level"] == 5
+    assert world.mission_area[1] - world.mission_area[0] == 500
+    assert sc["mission"]["detection_at_gcs"] and not logic["coverage"]
+    assert sc["duration_s"] == logic["mission_time_s"] == 2700
+    assert logic["poi_window_s"] == 2280 < logic["mission_time_s"] - logic["return_reserve_s"]
+    assert sc["targets"]["appear_window_s"][1] < 2280
+    last = max(sc["pois"], key=lambda p: p["appear_s"])
+    assert last["appear_s"] == 2280
+    pads = [tuple(u["pad_m"]) for u in sc["uavs"]]
+    assert set(pads) == {tuple(xy) for xy in world.pads}
+    assert all(math.dist(a, b) >= 20 for i, a in enumerate(pads) for b in pads[i+1:])
+    assert sc["pass"]["min_separation_m"] == 20
+    assert sc["pass"]["clean_unicast_pdr_min"] == 1
+    planner = RelayPlanner(load_radio_params(sc), RelayParams(**sc["relay"]), world)
+    gcs = tuple(sc["gcs"]["position_m"])
+    planner.set_gcs(gcs)
+    def visible(xy):
+        return planner.decide("test", gcs, (*xy, logic["survey_alt_m"]), 4).mode == LIVE
+    assert visible(last["reported_m"])
+    assert not visible((235, 235))
 
 
 def test_gc1_sectors_fit_inside_one_battery(gc1):
