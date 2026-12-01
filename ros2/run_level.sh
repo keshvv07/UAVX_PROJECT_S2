@@ -11,15 +11,19 @@
 # map2d.png and summary.json.
 set -uo pipefail
 
-LEVEL="${1:?usage: run_level.sh <0-5 | scenario name | scenario.yaml> [--gui] [--no-pov] [--seed N]}"
+LEVEL="${1:?usage: run_level.sh <0-5 | scenario name | scenario.yaml> [--gui] [--no-pov] [--seed N] [--realtime] [--spare]}"
 shift
 case "$LEVEL" in 05|level05) LEVEL=5 ;; esac
 GUI=false
 POV=true
+REALTIME=false
+SPARE=false
 SEED=-1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --gui) GUI=true ;;
+    --realtime) REALTIME=true ;;
+    --spare) SPARE=true ;;
     --no-pov) POV=false ;;      # skip the drone point-of-view window
     --seed) SEED="${2:?--seed needs a number}"; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -43,6 +47,14 @@ fi
 if [[ "$LEVEL" =~ ^[0-9]+$ ]]; then SCENARIO="level$LEVEL"; NAME="level$LEVEL"
 elif [[ -f "$LEVEL" ]]; then SCENARIO="$(realpath "$LEVEL")"; NAME="$(basename "$LEVEL" .yaml)"
 else SCENARIO="$LEVEL"; NAME="$LEVEL"; fi           # a scenario in uavx_swarm/config
+if [[ "$REALTIME" == true ]]; then
+  [[ "$SCENARIO" == level5 ]] || { echo "--realtime is a Level 5 practice configuration" >&2; exit 2; }
+  NAME="level5_practice"
+fi
+if [[ "$SPARE" == true && "$REALTIME" != true ]]; then
+  echo "--spare requires Level 5 --realtime practice" >&2
+  exit 2
+fi
 RUN_DIR="$HOME/uavx_runs/${NAME}_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$RUN_DIR"
 cd "$RUN_DIR"
@@ -53,7 +65,8 @@ pkill -f "gz sim" 2>/dev/null; pkill -f parameter_bridge 2>/dev/null; sleep 1
 
 echo "UAV-X $NAME -> $RUN_DIR"
 START=$(date +%s)
-setsid ros2 launch uavx_swarm uavx.launch.py scenario:="$SCENARIO" gui:="$GUI" pov:="$POV" run_dir:="$RUN_DIR" seed:="$SEED" \
+setsid ros2 launch uavx_swarm uavx.launch.py scenario:="$SCENARIO" gui:="$GUI" pov:="$POV" \
+  headless_rendering:="${UAVX_HEADLESS_RENDERING:-false}" realtime_practice:="$REALTIME" practice_spare:="$SPARE" run_dir:="$RUN_DIR" seed:="$SEED" \
   > "$RUN_DIR/launch.log" 2>&1 &
 LAUNCH_PID=$!
 trap 'kill -INT -- -$LAUNCH_PID 2>/dev/null' INT TERM

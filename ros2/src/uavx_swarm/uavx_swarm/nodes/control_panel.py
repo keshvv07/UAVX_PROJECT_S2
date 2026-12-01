@@ -149,13 +149,15 @@ class ControlPanel(Node):
         except ValueError:
             return
         with self._lock:
-            if ev.get("type") == "POI_VISIBILITY":
-                if ev["visible"]:
-                    self.pois.setdefault(ev["poi_id"], {"id": ev["poi_id"], "pos": ev["pos"],
-                                         "priority": ev["priority"], "status": "PENDING",
-                                         "latency_s": None, "hops": None})
-                else:
-                    self.pois.pop(ev["poi_id"], None)
+            if ev.get("type") == "POI_VISIBILITY" and not ev["visible"]:
+                self.pois.pop(ev["poi_id"], None)
+                return
+            if ev.get("type") in ("POI_VISIBILITY", "POI_QUEUE"):
+                poi = self.pois.setdefault(ev["poi_id"], {"id": ev["poi_id"], "pos": ev["pos"],
+                                           "priority": ev["priority"], "status": "PENDING",
+                                           "latency_s": None, "hops": None})
+                if ev["type"] == "POI_QUEUE":
+                    poi.update({key: ev[key] for key in ("status", "priority", "effective_priority", "owner")})
                 return
             if ev.get("type") == "POI_APPEARED" and self.sc["mission"].get("detection_at_gcs"):
                 return
@@ -358,7 +360,7 @@ PAGE = r"""<!doctype html>
       <th>buf</th><th>sweep</th><th></th></tr></thead><tbody id="fleet"></tbody></table>
     </section>
     <section><h2>Points of interest</h2>
-      <table><thead><tr><th>PoI</th><th>pri</th><th>status</th><th>report</th><th>hops</th></tr></thead>
+      <table><thead><tr><th>PoI</th><th>Priority</th><th>Queue priority</th><th>Status</th><th>Surveyor</th><th>Report</th><th>Hops</th></tr></thead>
       <tbody id="pois"></tbody></table>
     </section>
   </div>
@@ -555,14 +557,14 @@ function fleet(){
   }).join("");
 }
 function pois(){
-  $("pois").innerHTML = (S.pois||[]).map(p => {
+  $("pois").innerHTML = [...(S.pois||[])].sort((a,b) => (b.effective_priority ?? b.priority) - (a.effective_priority ?? a.priority)).map(p => {
     const lat = p.latency_s == null ? "-" : p.latency_s.toFixed(1) + " s";
     const cls = p.latency_s == null ? "" : p.latency_s <= 10 ? ' class="dot" ' : ' class="warnrow" ';
     const col = p.status === "DONE" ? "var(--ok)" : p.status === "REPORTED" ? "var(--warn)" : "var(--bad)";
     return `<tr><td><span class="dot" style="background:${col}"></span>${p.id}</td>
-      <td>${p.priority}</td><td>${p.status}</td><td${p.latency_s!=null&&p.latency_s>10?' class="warnrow"':''}>${lat}</td>
+      <td>${p.priority}</td><td>${p.effective_priority ?? p.priority}</td><td>${p.status}</td><td>${p.owner || "-"}</td><td${p.latency_s!=null&&p.latency_s>10?' class="warnrow"':''}>${lat}</td>
       <td>${p.hops==null?"-":p.hops}</td></tr>`;
-  }).join("") || '<tr><td colspan="5" class="muted">none announced yet</td></tr>';
+  }).join("") || '<tr><td colspan="7" class="muted">none announced yet</td></tr>';
 }
 function logs(){
   const el = $("log"), near = el.scrollTop + el.clientHeight > el.scrollHeight - 30;

@@ -1,0 +1,13 @@
+# Level 5 forest floor, metres in ENU. Repeat the existing grass texture across the 34 x 34 tile footprint.
+o grass_ground
+v -250 -250 0
+v 250 -250 0
+v 250 250 0
+v -250 250 0
+vt 0 0
+vt 34 0
+vt 34 34
+vt 0 34
+vn 0 0 1
+f 1/1/1 2/2/1 3/3/1
+f 1/1/1 3/3/1 4/4/1

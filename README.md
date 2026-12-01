@@ -82,6 +82,20 @@ bash run_level.sh 05           # five UAVs, original 500 m forest
 bash run_level.sh 4 --gui      # an earlier level, with the Gazebo window open
 ```
 
+For a real-time Level 5 practice flight on an NVIDIA-equipped Docker host, run from the project root:
+
+```bash
+docker compose -f compose.yaml -f compose.gpu.yaml run -d --service-ports sim run 5 --realtime --seed 42
+```
+
+This practice mode uses a 4 ms physics step, a 125 Hz simulated flight-control loop,
+rounded landing contacts, and low-detail tree visuals. The run directory contains
+the effective scenario, world, and generated meshes. Camera imagery and ground
+contact can differ from the detailed configuration. Actual speed depends on the host.
+Practice pad recharges take 25 simulated seconds. Add `--spare` after `--realtime`
+to stage one reserve UAV on the apron side of the GCS. The planner uses it when
+the primary fleet cannot fill a survey and its relay chain.
+
 **5. Run the tests without the simulator**
 
 The offline test suite needs no simulator and no ROS 2 install. From the `ros2` folder:

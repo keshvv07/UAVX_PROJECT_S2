@@ -1,0 +1,14 @@
+# Use the NVIDIA GPU for headless Gazebo camera and lidar rendering.
+# docker compose -f compose.yaml -f compose.gpu.yaml run -d --service-ports sim run 5 --seed 42
+services:
+  sim:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      UAVX_HEADLESS_RENDERING: "true"
+      NVIDIA_DRIVER_CAPABILITIES: graphics,utility,compute
