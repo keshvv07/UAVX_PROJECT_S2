@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from .connected_motion import MotionGate, Point
 from .coverage import lanes
@@ -11,6 +12,7 @@ from .relay_plan import LIVE, Chain
 UNAVAILABLE = {"FAILED", "LANDED", "DONE", "RECHARGE"}
 ACTIVE_POI = {"PENDING", "ASSIGNED", "DETECTED"}
 ARRIVAL_M = 3.0
+PRIORITY_AGING_S = 120.0
 
 
 @dataclass(frozen=True)
@@ -23,9 +25,11 @@ class ConnectedParams:
     cruise_penalty: float = 0.3
     reserve_pct: float = 8.0
     critical_pct: float = 20.0
+    recharge_max_cycles: int = 0
     separation_m: float = 20.0
     clearance_m: float = 8.0
     max_leg_m: float = 50.0
+    pad_arrival_m: float = ARRIVAL_M
 
     @classmethod
     def from_cfg(cls, cfg: dict, battery: dict | None = None, **overrides):
@@ -48,6 +52,9 @@ class UavView:
     connected: bool = True
     motion_done: str | None = None
     endurance_min: float | None = None
+    recharges: int = 0
+    battery_rth: bool = False
+    reserve: bool = False
 
     @property
     def airborne(self) -> bool:
@@ -66,6 +73,10 @@ class PoiView:
     survey_s: float = 20.0
     status: str = "PENDING"
     known_t: float = 0.0
+
+    def effective_priority(self, t: float) -> int:
+        age_steps = int(max(0.0, t - self.known_t) // PRIORITY_AGING_S)
+        return self.priority + min(age_steps, max(0, 5 - self.priority))
 
 
 @dataclass
@@ -107,6 +118,14 @@ class ConnectedPlanner:
         out = Plan()
         active = {p.id: p for p in pois if p.status in ACTIVE_POI}
         ready = {u.id: u for u in fleet if u.available}
+        loss_present = any(u.link == "LOST" or u.state in {"FAILED", "LANDED"} for u in fleet)
+        if not recall:
+            for uid, u in list(ready.items()):
+                needs_charge = u.batt < self.p.min_battery_pct or u.batt <= self.p.critical_pct
+                if (u.state == "READY" and not u.airborne and uid not in self.commands and needs_charge
+                        and u.recharges < self.p.recharge_max_cycles and math.dist(u.pos[:2], u.pad[:2]) <= 3.0):
+                    out.tasks[uid] = [{"id": f"RECHARGE:{u.recharges + 1}", "kind": "recharge"}]
+                    del ready[uid]
         by_id = {u.id: u for u in fleet}
         # Do not replace a movement authorization until the UAV has finished or
         # the watchdog has declared it lost. An ACK alone does not prove arrival.
@@ -116,24 +135,26 @@ class ConnectedPlanner:
                 del self.commands[uid]
         new_recovery = recall or ("battery" if self._need_recharge(fleet) else None)
         if new_recovery and new_recovery != self.recovery:
-            # Drain outstanding authorizations before changing the formation's goals.
-            if self.commands:
-                return self._output(out)
+            # Start recovery for idle aircraft while the motion gate protects
+            # every flight leg that is already in progress.
             self.recovery = new_recovery
             if new_recovery == "battery":
                 out.events.append(("CONNECTED_RECHARGE", {"reason": "reserve needed for connected return"}))
-        elif not self.commands and self.recovery == "battery" and not any(
-                u.airborne or u.state == "RECHARGE" for u in fleet if u.link != "LOST"):
-            self.recovery = None
+        elif self.recovery == "battery":
+            returning = ready.values() if loss_present else (u for u in fleet if u.link != "LOST")
+            if not any(u.airborne or u.id in self.commands for u in returning):
+                self.recovery = None
 
-        # A silent aircraft stays a potential dependent until the watchdog resolves it.
-        if any(u.airborne and u.link != "LOST" and u.state not in UNAVAILABLE and u.id not in ready
-               for u in fleet):
+        # Keep normal outage holds. Once a loss is declared, the connected fleet
+        # may form a replacement route around aircraft still waiting for contact.
+        separated = {u.id: u for u in fleet
+                     if u.airborne and u.link != "LOST" and u.state not in UNAVAILABLE and u.id not in ready}
+        if separated and not loss_present:
             return self._output(out)
         if self.recovery:
             self.work = None
             goals = self._home_goals(u for u in ready.values() if u.airborne)
-            self._move_batch(ready, goals, returning=self.recovery)
+            self._move_batch(ready, goals, returning=self.recovery, separated=separated)
             if self.recovery != "battery":
                 for u in ready.values():
                     if not u.airborne and u.state == "READY" and u.id not in self.commands:
@@ -141,42 +162,52 @@ class ConnectedPlanner:
             return self._output(out)
 
         w = self.work
-        if w is not None and not self.commands:
-            invalid = any(uid not in ready for uid in w.goals)
+        if w is not None:
+            invalid = not w.goals.keys() <= ready.keys()
+            if invalid:
+                w.surveying = False
+            pending = w.goals.keys() & self.commands.keys()
+            if invalid and loss_present:
+                # An isolated aircraft's leg stays a keep-out without blocking a new chain.
+                pending &= ready.keys()
+        if w is not None and not pending:
             finished = w.sector is None and w.job.id not in active
             if invalid or finished:
-                self.work = w = None
-            elif w.sector and active:
-                # A newly reported target can interrupt a sweep at a settled waypoint.
-                # The unfinished lane keeps its index and is retried later.
-                urgent = self._choose(out, ready, sorted(active.values(), key=self._priority), None)
+                retry = active.get(w.job.id) if invalid else None
+                self.work = w = self._choose(out, ready, [retry], None) if retry else None
+            elif not w.surveying:
+                urgent_jobs = [p for p in active.values() if w.sector
+                               or p.effective_priority(t) > w.job.effective_priority(t)]
+                urgent = self._choose(out, ready, self._prioritized(urgent_jobs, t), None)
                 if urgent:
+                    out.events.append(("PREEMPTED", {"target": w.job.id, "by": urgent.job.id}))
                     self.work = w = urgent
 
-        if w is None and not self.commands:
-            w = self._choose(out, ready, sorted(active.values(), key=self._priority), None)
+        if w is None:
+            w = self._choose(out, ready, self._prioritized(active.values(), t), None)
             if w is None:
                 w = self._choose_sweep(out, ready)
             self.work = w
         if w is None:
             # Park between batches of work through the same guarded return sequence.
             airborne = self._home_goals(u for u in ready.values() if u.airborne)
-            self._move_batch(ready, airborne, returning="park")
+            self._move_batch(ready, airborne, returning="park", separated=separated)
             return self._output(out)
 
         if any(uid not in ready for uid in w.goals):
             return self._output(out)
         if not w.surveying:
-            self._move_batch(ready, w.goals, work=w)
+            self._move_batch(ready, w.goals, work=w, separated=separated)
         # Idle aircraft may still be airborne after a chain change. Retract them
         # only through the same guard so they cannot leave a live dependency.
         spare = self._home_goals(u for u in ready.values() if u.airborne and u.id not in w.goals)
-        self._move_batch(ready, spare, returning="park")
+        self._move_batch(ready, spare, returning="park", separated=separated)
         at_goal = all(math.dist(ready[uid].pos, goal) <= ARRIVAL_M for uid, goal in w.goals.items())
-        if not w.surveying and not self.commands and not at_goal and self.blocked_work != w.job.id:
+        work_in_motion = self._work_in_motion(w)
+        if not w.surveying and not work_in_motion and not at_goal and self.blocked_work != w.job.id:
             self.blocked_work = w.job.id
             out.events.append(("WORK_BLOCKED", {"target": w.job.id, "reason": "no guarded flight leg"}))
-        if not w.surveying and not self.commands and at_goal:
+        if not w.surveying and not work_in_motion and at_goal:
             if w.sector:
                 self.sweep_index[w.sector] += 1
                 if self.sweep_index[w.sector] == len(self.sectors[w.sector]):
@@ -189,11 +220,11 @@ class ConnectedPlanner:
         return self._output(out)
 
     @staticmethod
-    def _priority(p: PoiView):
-        return (-p.priority, p.known_t, p.id)
+    def _prioritized(pois, t: float):
+        return sorted(pois, key=lambda p: (-p.effective_priority(t), p.known_t, p.id))
 
     def _output(self, out: Plan) -> Plan:
-        out.tasks = {uid: [task] for uid, task in self.commands.items()}
+        out.tasks.update({uid: [task] for uid, task in self.commands.items()})
         w = self.work
         if w and w.sector is None:
             out.owners[w.job.id] = w.surveyor
@@ -203,6 +234,9 @@ class ConnectedPlanner:
                                          "alt": goal[2], "survey_s": w.job.survey_s,
                                          "priority": w.job.priority}]
         return out
+
+    def _work_in_motion(self, work: Work) -> bool:
+        return any(uid in self.commands for uid in work.goals)
 
     def _choose_sweep(self, out: Plan, fleet) -> Work | None:
         for sector, points in self.sectors.items():
@@ -217,12 +251,13 @@ class ConnectedPlanner:
 
     def _choose(self, out: Plan, fleet, jobs, sector) -> Work | None:
         eligible = [u for u in fleet.values()
-                    if u.batt >= self.p.min_battery_pct and (u.airborne or u.state == "READY")]
+                    if u.batt >= self.p.min_battery_pct and (u.airborne or u.state == "READY")
+                    and u.state != "LANDING" and self.commands.get(u.id, {}).get("kind") != "land"]
         if not eligible:
             return None
         budget = min(self.p.max_relays, len(eligible) - 1)
         for job in jobs:
-            surveyors = sorted(eligible, key=lambda u: (u.id != self.last_surveyor, u.alt,
+            surveyors = sorted(eligible, key=lambda u: (u.reserve, u.id != self.last_surveyor, u.alt,
                                                         math.dist(u.pos[:2], job.pos[:2]), u.id))
             # A fixed survey altitude makes the geometry independent of which UAV flies.
             if self.p.survey_alt_m:
@@ -234,6 +269,9 @@ class ConnectedPlanner:
                 if chain.mode != LIVE:
                     continue
                 candidates = {u.id: u for u in eligible if u.id != surveyor.id}
+                regular = {uid: u for uid, u in candidates.items() if not u.reserve}
+                if len(regular) >= chain.relays:
+                    candidates = regular
                 goals = self._reuse_stations(surveyor, target, candidates)
                 if goals is None:
                     goals = self._assign_anchors(chain, candidates)
@@ -246,6 +284,9 @@ class ConnectedPlanner:
                 self.last_surveyor = surveyor.id
                 self.station_assignments = {uid: point for uid, point in goals.items() if uid != surveyor.id}
                 out.events.append(("CHAIN_PLANNED", chain.to_dict()))
+                for u in eligible:
+                    if u.reserve and u.id in goals:
+                        out.events.append(("RESERVE_ASSIGNED", {"uav": u.id, "poi_id": job.id}))
                 if sector is None:
                     out.events.append(("ASSIGNED", {"poi_id": job.id, "uav": surveyor.id,
                                                      "priority": job.priority, "relays_needed": chain.needed}))
@@ -270,16 +311,27 @@ class ConnectedPlanner:
         return anchors if self.guard.allows(spans, surveyor.id) else None
 
     def _assign_anchors(self, chain, candidates) -> dict[str, Point]:
-        """Keep a station with its current aircraft where geometry permits."""
-        slots = {}
-        for anchor in chain.points:
-            uid = min(candidates, key=lambda key: (
-                math.dist(candidates[key].pos, anchor)
-                - (20.0 if key in self.station_assignments else 0.0),
-                -candidates[key].batt, key))
-            slots[uid] = anchor
-            del candidates[uid]
-        return slots
+        """Assign all relay stations together to minimize fleet travel."""
+        aircraft = sorted(candidates.values(), key=lambda u: (-u.batt, u.id))
+        distances = [[math.dist(u.pos, anchor) for u in aircraft] for anchor in chain.points]
+
+        @lru_cache(maxsize=None)
+        def assign(used: int) -> tuple[float, tuple[int, ...]]:
+            station = used.bit_count()
+            if station == len(distances):
+                return 0.0, ()
+            best_cost, best_indices = math.inf, ()
+            for i, distance in enumerate(distances[station]):
+                bit = 1 << i
+                if used & bit:
+                    continue
+                remaining, indices = assign(used | bit)
+                if distance + remaining < best_cost:
+                    best_cost, best_indices = distance + remaining, (i, *indices)
+            return best_cost, best_indices
+
+        _, indices = assign(0)
+        return {aircraft[i].id: anchor for i, anchor in zip(indices, chain.points)}
 
     def _need_recharge(self, fleet) -> bool:
         for u in fleet:
@@ -289,7 +341,7 @@ class ConnectedPlanner:
             home_s = 1.5 * math.dist(u.pos[:2], u.pad[:2]) / self.p.speed_mps + u.pos[2] / 1.5 + 55.0
             home_pct = home_s * 100.0 * (1.0 + self.p.cruise_penalty) / (
                 60.0 * (u.endurance_min or self.p.endurance_min))
-            if u.batt <= max(self.p.critical_pct, home_pct + self.p.reserve_pct):
+            if u.battery_rth or u.batt <= max(self.p.critical_pct, home_pct + self.p.reserve_pct):
                 return True
         return False
 
@@ -302,22 +354,25 @@ class ConnectedPlanner:
         return {u.id: (*u.pad[:2], 10.0 if math.dist(u.pos[:2], u.pad[:2]) < 60.0 else min(u.alt, 35.0))
                 for u in airborne}
 
-    def _move_batch(self, fleet, goals, work: Work | None = None, returning: str | None = None):
+    def _move_batch(self, fleet, goals, work: Work | None = None, returning: str | None = None, separated=None):
         if not goals:
             return
         self.guard.link_safe.cache_clear()
         self.guard.pair_safe.cache_clear()
         spans = {u.id: (u.pos, u.pos) for u in fleet.values() if u.airborne}
+        separated = separated or {}
+        protected = {uid: (u.pos, u.pos) for uid, u in separated.items()}
         for uid, command in self.commands.items():
-            if uid not in fleet:
+            u = fleet.get(uid) or separated.get(uid)
+            if u is None:
                 # Do not assume a command in progress has cleared its span.
                 return
-            start = fleet[uid].pos
+            start = u.pos
             if command["kind"] == "move":
                 end = (*command["pos"], command["alt"])
             else:
                 end = (start[0], start[1], 0.0)
-            spans[uid] = (start, end)
+            (protected if uid in separated else spans)[uid] = (start, end)
         # Launch the farthest station first and keep the aircraft in formation order.
         # On recovery allow the outermost aircraft to move inward first.
         ordered = sorted(goals, key=lambda uid: (
@@ -330,10 +385,11 @@ class ConnectedPlanner:
             u, goal = fleet[uid], goals[uid]
             if not u.airborne and uid != next_launch:
                 continue
-            if returning and math.dist(u.pos[:2], u.pad[:2]) <= 1.5:
+            if returning and math.dist(u.pos[:2], u.pad[:2]) <= self.p.pad_arrival_m:
                 landing = (u.pos, (u.pos[0], u.pos[1], 0.0))
                 spans[uid] = landing
-                if self.guard.free(landing, self.p.clearance_m) and self.guard.allows(spans, uid):
+                if (self.guard.free(landing, self.p.clearance_m, landing_pad=u.pad)
+                        and self.guard.allows(spans, uid, protected.values())):
                     self._issue(uid, "land", reason=returning)
                 else:
                     spans[uid] = (u.pos, u.pos)
@@ -346,9 +402,12 @@ class ConnectedPlanner:
                     continue
                 span = (u.pos, dest)
                 spans[uid] = span
-                if self.guard.free(span, self.p.clearance_m) and self.guard.allows(spans, uid):
+                if (self.guard.free(span, self.p.clearance_m, departure_pad=u.pad)
+                        and self.guard.allows(spans, uid, protected.values())):
                     station = work is not None and uid != work.surveyor and math.dist(dest, goal) <= ARRIVAL_M
-                    self._issue(uid, "move", pos=list(dest[:2]), alt=dest[2],
+                    arrival_m = min(ARRIVAL_M, self.p.pad_arrival_m) if returning and dest[:2] == u.pad[:2] else ARRIVAL_M
+                    self._issue(uid, "move", pos=list(dest[:2]), alt=dest[2], arrival_m=arrival_m,
+                                takeoff=not u.airborne,
                                 relay=station, serves=work.job.id if work else "",
                                 scan=bool(work and work.sector and uid == work.surveyor and u.airborne))
                     break
@@ -396,8 +455,10 @@ class ConnectedPlanner:
         transit_alt = min(90.0, self.relay.p.relay_alt_m + self.p.separation_m + 7.0)
         if self.relay.map:
             transit_alt = min(transit_alt, self.relay.map.fence_alt_m - 4.0)
-        if z + 5.0 < transit_alt:
-            yield (x, y, min(z + 20.0, transit_alt))
+        climb = (x, y, min(z + 20.0, transit_alt))
+        at_goal_height = abs(z - goal[2]) <= ARRIVAL_M
+        if z + 5.0 < transit_alt and not at_goal_height:
+            yield climb
         for angle in (30, -30, 60, -60, 90, -90):
             if span < 4.0:
                 break
@@ -405,3 +466,6 @@ class ConnectedPlanner:
             length = min(span, 20.0)
             yield (round(x + length * math.cos(turn), 2),
                    round(y + length * math.sin(turn), 2), z)
+        # Try a lateral relay handoff before climbing away from an attained height.
+        if z + 5.0 < transit_alt and at_goal_height:
+            yield climb

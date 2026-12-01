@@ -14,11 +14,13 @@ The run ends when the referee (mission_monitor) or bench_check exits.
 """
 import os
 import re
+import sys
+import yaml
 from datetime import datetime
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, EmitEvent, IncludeLaunchDescription,
+from launch.actions import (DeclareLaunchArgument, EmitEvent, ExecuteProcess, IncludeLaunchDescription,
                             LogInfo, OpaqueFunction, RegisterEventHandler,
                             SetEnvironmentVariable)
 from launch.event_handlers import OnProcessExit
@@ -28,6 +30,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 from uavx_swarm.common import load_scenario, origin, resolve_scenario
+from uavx_swarm.practice_world import round_landing_feet, simplify_tree_visuals
 from uavx_swarm.sitl_storage import prepare_namespaces
 from uavx_swarm.world_map import WorldMap
 
@@ -45,15 +48,12 @@ def _prepare_run_dir(run_dir: str, scenario: dict) -> str:
     return run_dir
 
 
-def _vehicle_sdf(uav: dict, run_dir: str) -> str:
+def _vehicle_sdf(uav: dict, run_dir: str, base_model: str) -> str:
     src = os.path.join(get_package_share_directory("uavx_gazebo"), "models", "uavx_quad", "model.sdf")
     with open(src, encoding="utf-8") as fh:
         sdf = fh.read()
     # sdformat_urdf cannot resolve package:// in an SDF include. Use the installed
     # ROS package path so robot_state_publisher and Gazebo load the same airframe.
-    base_model = os.path.join(
-        get_package_share_directory("ardupilot_gazebo"), "models", "iris_with_standoffs"
-    )
     sdf = sdf.replace("package://ardupilot_gazebo/models/iris_with_standoffs", base_model, 1)
     rgba = " ".join(f"{c:.3f}" for c in list(uav["color"])[:3]) + " 1"
     sdf = sdf.replace("0.1 0.6 1.0 1", rgba)
@@ -112,6 +112,27 @@ def _launch(context):
     scenario_path = resolve_scenario(scenario_arg)
     scenario = load_scenario(scenario_path)
     run_dir = _prepare_run_dir(LaunchConfiguration("run_dir").perform(context), scenario)
+    base_model = os.path.join(get_package_share_directory("ardupilot_gazebo"), "models", "iris_with_standoffs")
+    practice = LaunchConfiguration("realtime_practice").perform(context).lower() in ("1", "true")
+    spare = LaunchConfiguration("practice_spare").perform(context).lower() in ("1", "true")
+    if spare and not practice:
+        raise ValueError("The reserve aircraft requires realtime_practice")
+    if practice:
+        if scenario_arg != "level5":
+            raise ValueError("Real-time practice requires scenario:=level5")
+        scenario["physics_step_s"] = 0.004
+        scenario["ap_params"]["SCHED_LOOP_RATE"] = 125
+        scenario["companion"]["recharge"]["pad_s"] = 25.0
+        if spare:
+            scenario["name"] = "forest_5_uavs_with_reserve"
+            scenario["uavs"].append({
+                "id": "uav6", "sysid": 6, "instance": 5, "pad_m": [-380.0, 32.0],
+                "cruise_alt_m": 50.0, "color": [0.45, 0.65, 0.95], "reserve": True,
+            })
+        scenario_path = os.path.join(run_dir, "practice.yaml")
+        with open(scenario_path, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(scenario, fh, sort_keys=False)
+        base_model = round_landing_feet(base_model, run_dir)
     gui = LaunchConfiguration("gui").perform(context).lower() in ("1", "true", "yes")
     headless = LaunchConfiguration("headless_rendering").perform(context).lower() in ("1", "true", "yes")
     pov = LaunchConfiguration("pov").perform(context).lower() in ("1", "true", "yes")
@@ -127,6 +148,8 @@ def _launch(context):
                        run_dir, scenario["uavs"])
 
     world_path = _world_file(scenario, run_dir)
+    if practice:
+        simplify_tree_visuals(world_path)
     actions = [
         LogInfo(msg=f"UAV-X level {scenario['level']} '{scenario['name']}' -> run dir {run_dir}"),
         SetEnvironmentVariable("UAVX_RUN_DIR", run_dir),
@@ -140,6 +163,10 @@ def _launch(context):
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(pkg_ros_gz_sim, "launch", "gz_sim.launch.py")),
             launch_arguments={"gz_args": "-g -v1"}.items()))
+
+    if practice:
+        actions.append(ExecuteProcess(
+            cmd=[sys.executable, "-m", "uavx_swarm.practice_pacing", scenario["world"]], output="log"))
 
     # Sim clock: Gazebo publishes every 1 ms step; 100 Hz is plenty for ROS timers.
     actions.append(Node(package="ros_gz_bridge", executable="parameter_bridge", name="clock_bridge",
@@ -171,7 +198,7 @@ def _launch(context):
                 "namespace": uav["id"],
                 "robot_name": uav["id"],
                 "world_name": scenario["world"],
-                "sdf_file": _vehicle_sdf(uav, run_dir),
+                "sdf_file": _vehicle_sdf(uav, run_dir, base_model),
                 "bridge_config_file": bridge_cfg,
                 "defaults": defaults,
                 "home": sitl_home,
@@ -221,6 +248,10 @@ def generate_launch_description():
         DeclareLaunchArgument("scenario", default_value="level0",
                               description="Scenario name in uavx_swarm/config (level0..level4) or a YAML path"),
         DeclareLaunchArgument("gui", default_value="false", description="Open the Gazebo GUI"),
+        DeclareLaunchArgument("realtime_practice", default_value="false",
+                              description="Use the Level 5 real-time practice physics and scenery"),
+        DeclareLaunchArgument("practice_spare", default_value="false",
+                              description="Stage a reserve UAV for Level 5 practice"),
         DeclareLaunchArgument("pov", default_value="true",
                               description="Open the drone point-of-view window (scenarios that list pov_viewer)"),
         DeclareLaunchArgument("headless_rendering", default_value="false",

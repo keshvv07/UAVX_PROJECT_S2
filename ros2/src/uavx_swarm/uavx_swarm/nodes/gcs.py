@@ -12,7 +12,7 @@ from uavx_interfaces.msg import NetworkState, RadioPacket
 
 from ..common import EVENT_QOS, LATCHED_QOS, EventBus, dist2, load_scenario, now_s, spin
 from ..coverage import lane_spacing_m, partition, sweep_time_s, lanes
-from ..mission_plan import ConnectedParams, ConnectedPlanner, PoiView, UavView
+from ..mission_plan import ARRIVAL_M, ConnectedParams, ConnectedPlanner, PoiView, UavView
 from ..radio_endpoint import DEFAULT_TTL, RadioEndpoint, packet_age_s
 from ..radio_model import load_radio_params
 from ..relay_plan import RelayParams, RelayPlanner
@@ -46,10 +46,12 @@ class Gcs(Node):
         for u in self.sc["uavs"]:
             self.uavs[u["id"]] = {"id": u["id"], "sysid": u["sysid"], "pad": tuple(u["pad_m"][:2]),
                                   "alt": float(u["cruise_alt_m"]), "link": "UNKNOWN", "last_seen": None,
+                                  "reserve": bool(u.get("reserve")),
                                   "status": {}, "pos": (u["pad_m"][0], u["pad_m"][1], 0.0), "queue": [],
                                   "version": 0, "acked_version": 0, "recall_sent": False,
                                   "role": "IDLE", "status_t": -float("inf"), "tasks": None}
         self.pois: dict[str, dict] = {}
+        self.poi_queue_view: dict[str, dict] = {}
         self.relay_budget = None
         self.relay_slots = {}
         self.confirmed_images = {}
@@ -77,8 +79,11 @@ class Gcs(Node):
                                       for s in self.sectors})
 
         companion = self.sc.get("companion") or {}
+        recharge = companion.get("recharge") or {}
         params = ConnectedParams.from_cfg(
             self.cfg, companion.get("battery"), clearance_m=float(companion.get("obstacle_clearance_m", 8.0)),
+            recharge_max_cycles=int(recharge.get("max_cycles", 3)) if recharge.get("enabled") else 0,
+            pad_arrival_m=float(self.sc["pass"].get("pad_error_m", ARRIVAL_M)),
             separation_m=float(self.sc["pass"].get("min_separation_m", 20.0)))
         self.cplan = ConnectedPlanner(self.relay, self.pos, params, self.sectors, self.lane_spacing)
 
@@ -134,7 +139,7 @@ class Gcs(Node):
 
     def _on_radio(self, pkt: RadioPacket, payload: dict) -> None:
         u = self.uavs.get(pkt.src)
-        if u is None:
+        if u is None or u["status"].get("state") == "FAILED":
             return
         t = now_s(self)
         u["last_seen"] = t
@@ -156,12 +161,15 @@ class Gcs(Node):
             if status_t <= u["status_t"]:
                 return
             prev = u["status"]
-            if any(prev.get(key) != payload.get(key) for key in ("state", "connected", "motion_done")):
+            if any(prev.get(key) != payload.get(key) for key in ("state", "connected", "motion_done", "battery_rth")):
                 self.dirty = True
             u["status_t"] = status_t
             u["status"] = payload
             u["pos"] = tuple(payload.get("pos", u["pos"]))
             u["role"] = payload.get("role", u["role"])
+            if payload.get("state") == "FAILED":
+                self._declare_lost(u, t, packet_age_s(self, pkt), reason="failure reported")
+                return
             route = payload.get("route") or {}
             if (pkt.final_dst or pkt.dst) == "*":
                 self.route.on_advert(pkt.src, float(route["cost"]) if route.get("cost") is not None else float("inf"), route.get("next_hop", ""),
@@ -286,6 +294,21 @@ class Gcs(Node):
         self.dirty = True
 
     # ---------------------------------------------------------------- supervision
+    def _declare_lost(self, u: dict, t: float, detection_s: float, reason: str) -> None:
+        uid = u["id"]
+        u["link"] = "LOST"
+        u["tasks"] = None
+        self.radio.cancel(lambda e: e["kind"] == "TASKS" and e["dst"] == uid)
+        orphans = [p["id"] for p in self.pois.values()
+                   if p["owner"] == uid and p["status"] in ("PENDING", "ASSIGNED", "DETECTED")]
+        work = self.cplan.work
+        assigned_relay = work is not None and uid in work.goals and uid != work.surveyor
+        self.events.emit("UAV_DECLARED_LOST", uav=uid, detection_s=round(detection_s, 2), reason=reason,
+                         orphans=orphans, was_relay=assigned_relay or u["role"] == "RELAY", role=u["role"])
+        if orphans:
+            self.recovery_pending.append({"lost": uid, "pois": orphans, "declared_t": t})
+        self.dirty = True
+
     def _supervise(self) -> None:
         t = now_s(self)
         if self.t0 is None:
@@ -299,14 +322,7 @@ class Gcs(Node):
                 continue
             silent = t - u["last_seen"]
             if silent > self.cfg["lost_timeout_s"]:
-                u["link"] = "LOST"
-                u["tasks"] = None
-                orphans = [p["id"] for p in self.pois.values()
-                           if p["owner"] == u["id"] and p["status"] in ("PENDING", "ASSIGNED", "DETECTED")]
-                self.events.emit("UAV_DECLARED_LOST", uav=u["id"], detection_s=round(silent, 2),
-                                 orphans=orphans, was_relay=u["role"] == "RELAY", role=u["role"])
-                self.recovery_pending.append({"lost": u["id"], "pois": orphans, "declared_t": t})
-                self.dirty = True
+                self._declare_lost(u, t, silent, reason="radio timeout")
             elif u["link"] == "OK" and silent > self.cfg["fail_timeout_s"]:
                 u["link"] = "OUT_OF_RANGE"
                 u["silent_since"] = u["last_seen"]
@@ -321,7 +337,9 @@ class Gcs(Node):
             self._plan(t)
 
     def _update_coverage(self):
-        budget = min(self.cfg["max_relays"], sum(u["link"] != "LOST" for u in self.uavs.values()) - 1)
+        survivors = sum(u["link"] != "LOST" and u["status"].get("state") not in ("FAILED", "LANDED")
+                        for u in self.uavs.values())
+        budget = min(self.cfg["max_relays"], survivors - 1)
         for poi in self.pois.values():
             if poi["status"] == "DONE" or (budget == self.relay_budget and "visible" in poi):
                 continue
@@ -342,10 +360,13 @@ class Gcs(Node):
                                  link=u["link"], motion_done=status.get("motion_done"),
                                  connected=bool(status.get("connected"))
                                  and t - u["status_t"] <= self.cfg["fail_timeout_s"],
-                                 endurance_min=status.get("endurance_min")))
-        pois = [PoiView(p["id"], tuple(p["pos"][:2]), p["priority"], p["survey_s"],
-                        p["status"], p["known_t"]) for p in self.pois.values() if p.get("visible", True)]
-        plan = self.cplan.plan(t, fleet, pois, self.recall_reason)
+                                 endurance_min=status.get("endurance_min"),
+                                 recharges=int(status.get("recharges", 0)), battery_rth=bool(status.get("battery_rth")),
+                                 reserve=u["reserve"]))
+        pois = {p["id"]: PoiView(p["id"], tuple(p["pos"][:2]), p["priority"], p["survey_s"],
+                                 p["status"], p["known_t"]) for p in self.pois.values()}
+        plan = self.cplan.plan(t, fleet, [p for p in pois.values() if self.pois[p.id].get("visible", True)],
+                               self.recall_reason)
         if self.sc["mission"].get("detection_at_gcs"):
             self._publish_relay_changes()
         for name, fields in plan.events:
@@ -353,13 +374,31 @@ class Gcs(Node):
                 self.covered_sectors.add(fields["sector"])
             self.events.emit(name, **fields)
         for pid, poi in self.pois.items():
-            if poi["status"] in ("DONE", "UNFOUND"):
+            if poi["status"] not in ("DONE", "UNFOUND"):
+                poi["owner"] = plan.owners.get(pid)
+                if poi["owner"] and poi["status"] == "PENDING":
+                    poi["status"] = "ASSIGNED"
+                elif not poi["owner"] and poi["status"] == "ASSIGNED":
+                    poi["status"] = "PENDING"
+            status = poi["status"]
+            if not poi.get("visible", True) and status != "DONE":
+                self.poi_queue_view.pop(pid, None)
                 continue
-            poi["owner"] = plan.owners.get(pid)
-            if poi["owner"] and poi["status"] == "PENDING":
-                poi["status"] = "ASSIGNED"
-            elif not poi["owner"] and poi["status"] == "ASSIGNED":
-                poi["status"] = "PENDING"
+            if status in ("PENDING", "ASSIGNED"):
+                if not poi["owner"]:
+                    status = "WAITING" if self.cplan.recovery else "QUEUED"
+                elif self.cplan.work and self.cplan.work.surveying:
+                    status = "SURVEYING"
+                else:
+                    status = "DEPLOYING"
+            if status == "DETECTED":
+                status = "REPORTED"
+            row = {"poi_id": pid, "pos": poi["pos"], "priority": poi["priority"],
+                   "effective_priority": pois[pid].effective_priority(t),
+                   "owner": poi["owner"], "status": status}
+            if self.poi_queue_view.get(pid) != row:
+                self.poi_queue_view[pid] = row
+                self.events.emit("POI_QUEUE", **row)
         for uid, u in self.uavs.items():
             if u["link"] != "OK":
                 continue

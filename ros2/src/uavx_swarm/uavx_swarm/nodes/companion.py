@@ -13,6 +13,7 @@ from uavx_interfaces.msg import NetworkState, PoiDetection, RadioPacket
 from ..ap_client import ArduPilotClient
 from ..common import (EVENT_QOS, SENSOR_QOS, EventBus, dist2, dumps, load_scenario,
                       now_s, spin, uav_by_id)
+from ..mission_plan import ARRIVAL_M
 from ..radio_endpoint import DEFAULT_TTL, RadioEndpoint, packet_age_s
 from ..routing import RouteParams, RouteTable
 from ..world_map import WorldMap
@@ -22,6 +23,7 @@ WORKING = {"NAVIGATE", "SURVEY", "MOVE", "HOLD"}
 FINAL = {"LANDED", "FAILED", "DONE"}
 LEASHED = {"MOVE", "SURVEY", "HOLD"}
 GROUND = {"BOOT", "PREFLIGHT", "READY", "ARMING"}
+MOVE_TIMEOUT_S = 30.0
 
 DEFAULTS = {
     "survey_s": 20.0,
@@ -124,6 +126,7 @@ class Companion(Node):
         self.reported: dict[str, dict] = {}
         self.detections: dict[str, list] = {}
         self.return_reason = ""
+        self.battery_rth_requested = False
         self.future = None
         self.next_cmd_t = 0.0
         self.last_t = None
@@ -148,6 +151,7 @@ class Companion(Node):
         self.recharge_t = 0.0
         self.flight_s = 0.0
         self.hold_point = None
+        self.move_stop = None
         self.leash_pos = None
 
         if self.sc["mission"].get("detection_at_gcs"):
@@ -253,16 +257,20 @@ class Companion(Node):
                 self.was_airborne = True
             if self.state != "LANDING" and self.ap.mode_name in ("RTL", "LAND", "SMART_RTL") and t - self.state_t > 3.0:
                 self.events.emit("AUTOPILOT_TOOK_OVER", mode=self.ap.mode_name)
+                if self.ap.mode_name in ("RTL", "SMART_RTL") and not self.return_reason:
+                    self.return_reason = "autopilot return"
                 self._set("LANDING", reason=f"autopilot {self.ap.mode_name}")
             if self.state not in ("RETURN", "LANDING") and not self.return_reason:
                 if not self.connected_policy:
                     self._check_battery()
-                elif self.battery.pct <= 1.0:
-                    # Emergency landing is recorded as such; routine recovery is sequenced by the GCS.
-                    self.events.emit("BATTERY_LAND_EMERGENCY", battery_pct=self.battery.pct)
-                    self.return_reason = "battery emergency"
-                    self.ap.set_mode("LAND")
-                    self._set("LANDING")
+                else:
+                    self._request_connected_rth()
+                    if self.battery.pct <= 1.0:
+                        # The GCS sequences routine returns. Land locally if the pack is exhausted.
+                        self.events.emit("BATTERY_LAND_EMERGENCY", battery_pct=self.battery.pct)
+                        self.return_reason = "battery emergency"
+                        self.ap.set_mode("LAND")
+                        self._set("LANDING")
             if self.connected_policy and self._leash():
                 return
         handler = getattr(self, f"_st_{self.state.lower()}", None)
@@ -295,6 +303,16 @@ class Companion(Node):
                 self.tasks = []
                 self.motion_done = task["id"]
                 self._set("LANDED", reason=task["reason"])
+            elif task["kind"] == "recharge":
+                if self.ap.armed or self.ap.flying:
+                    return
+                self.tasks = []
+                self.motion_done = task["id"]
+                self.return_reason = "battery"
+                if self._recharge_allowed():
+                    self._begin_recharge()
+                else:
+                    self.return_reason = ""
             elif task["kind"] == "move":
                 self.takeoff_alt = task["alt"]
                 self._set("ARMING")
@@ -322,9 +340,18 @@ class Companion(Node):
             self.events.emit("TAKEOFF_RETRY", reason="disarmed on the ground")
             self._set("ARMING")
             return
-        if z >= self.takeoff_alt - self.cfg["alt_tolerance_m"]:
+        commanded_launch = self.connected_policy and self.tasks and self.tasks[0].get("takeoff")
+        if z >= self.takeoff_alt - self.cfg["alt_tolerance_m"] and (
+                not commanded_launch or self._motion_settled()):
             self.events.emit("AIRBORNE", alt=round(z, 1), climb_s=round(now_s(self) - self.takeoff_t, 1))
+            if commanded_launch:
+                # Guided takeoff already finished the vertical leg. Use the
+                # current airborne position for the next guarded waypoint.
+                self.motion_done = self.tasks.pop(0)["id"]
             self._next_task()
+            if commanded_launch and self.state == "HOLD":
+                self.hold_point = None
+                self._broadcast_status(urgent=True)
         elif z < 1.0 and now_s(self) - self.state_t > 5.0 and self._every(4.0):
             self.ap.takeoff(self.takeoff_alt)
 
@@ -365,7 +392,11 @@ class Companion(Node):
         if task["kind"] == "move":
             self.relay_point = None
             self.on_station = False
-            self._set("MOVE", task=task["id"], target=task["pos"])
+            self.move_stop = None
+            self._set("MOVE", task=task["id"], target=task["pos"], alt=task["alt"])
+            if self._connected():
+                self.ap.goto(*task["pos"], task["alt"])
+                self.next_cmd_t = self.state_t + 1.0
         elif task["kind"] == "land":
             self.return_reason = task["reason"]
             self.ap.set_mode("LAND")
@@ -380,17 +411,40 @@ class Companion(Node):
     def _st_move(self) -> None:
         task = self.current
         point = (*task["pos"], task["alt"])
-        if self._arrived(task["pos"], task["alt"]) and self.ap.ground_speed < 0.8:
+        t = now_s(self)
+        position = self._pos()
+        settled = self._motion_settled()
+        if self.move_stop is not None:
+            if t - self.move_stop >= 1.0 and settled:
+                self.motion_done = task["id"]
+                self._next_task()
+                if self.state == "HOLD":
+                    self.hold_point = None
+                    self._broadcast_status(urgent=True)
+            elif self._every(0.5):
+                self.ap.velocity(0.0, 0.0, 0.0)
+        elif math.dist(position, point) <= task.get("arrival_m", ARRIVAL_M) and settled:
             self.motion_done = task["id"]
             if task.get("relay"):
                 self.relay_point, self.on_station = point, True
                 self.events.emit("RELAY_ON_STATION", point=list(point), serves=task["serves"],
                                  cost=self.route.advert()["cost"])
             self._next_task()
+            # Keep the accepted setpoint so a small EKF offset does not move a settled relay.
+            if self.state == "HOLD":
+                self.hold_point = point
+        elif t - self.state_t >= MOVE_TIMEOUT_S:
+            # Let the GCS replan only after this aircraft has come to a stop.
+            self.move_stop = t
+            self.events.emit("MOVE_STALLED", task=task["id"], position=position, target=point)
+            self.ap.velocity(0.0, 0.0, 0.0)
         elif self._every(1.0):
             # The GCS checked this straight segment. An independent detour here
             # could leave its certified radio envelope.
             self.ap.goto(*point)
+
+    def _motion_settled(self) -> bool:
+        return self.ap.ground_speed < 0.8 and abs(self.ap.vertical_speed) < 0.8
 
     def _complete_current(self, outcome: str) -> None:
         task = self.current
@@ -495,8 +549,11 @@ class Companion(Node):
     def _st_hold(self) -> None:
         if self.tasks:
             self._next_task()
-        elif self.hold_point is not None and self._every(1.0):
-            self.ap.goto(*self.hold_point)
+        elif self._every(1.0):
+            if self.hold_point is not None:
+                self.ap.goto(*self.hold_point)
+            elif self.connected_policy:
+                self.ap.velocity(0.0, 0.0, 0.0)
 
     def _st_return(self) -> None:
         self._fly_to(self.pad, self.alt)
@@ -517,18 +574,16 @@ class Companion(Node):
                              battery_pct=round(self.battery.pct, 1), flight_s=round(self.flight_s, 1),
                              max_speed_mps=round(self.max_speed, 2), max_alt_m=round(self.max_alt, 1),
                              tasks_done=self.done_ids, forwarded=self.forwarded)
-            if self.connected_policy and self.return_reason == "park":
-                # parked, not finished: on its pad, beside the GCS, ready to launch again
+            if self._recharge_allowed():
+                self._begin_recharge()
+            elif self.connected_policy and self.return_reason == "park":
+                # A parked aircraft with a full pack or no charge cycles left can wait on the pad.
                 self.return_reason = ""
                 self.was_airborne = False
                 self.takeoff_t = None
                 self.path_goal = None
                 self.events.emit("PARKED", battery_pct=round(self.battery.pct, 1))
                 self._set("READY", parked=True)
-                return
-            if self._recharge_allowed():
-                self.recharge_t = now_s(self)
-                self._set("RECHARGE", cycle=self.recharges + 1)
             else:
                 self._set("LANDED")
             return
@@ -548,9 +603,16 @@ class Companion(Node):
         rc = self.cfg.get("recharge") or {}
         if not rc.get("enabled") or self.mode == "local":
             return False
-        if self.return_reason not in ("battery", "lost link"):
+        if self.return_reason not in ("battery", "battery emergency", "lost link", "autopilot return", "park"):
             return False
-        return self.recharges < int(rc.get("max_cycles", 3))
+        if self.return_reason == "park" and self.battery.pct >= float(rc.get("to_pct", 100.0)):
+            return False
+        return (self.recharges < int(rc.get("max_cycles", 3))
+                and math.dist(self._pos()[:2], self.pad[:2]) <= 3.0)
+
+    def _begin_recharge(self) -> None:
+        self.recharge_t = now_s(self)
+        self._set("RECHARGE", cycle=self.recharges + 1)
 
     def _st_recharge(self) -> None:
         rc = self.cfg["recharge"]
@@ -560,6 +622,7 @@ class Companion(Node):
         if self.sc["mission"].get("detection_at_gcs"):
             self.flight_s = 0.0
         self.battery.reset(float(rc.get("to_pct", 100.0)))
+        self.battery_rth_requested = False
         self.return_reason = ""
         self.was_airborne = False
         self.takeoff_t = None
@@ -574,9 +637,17 @@ class Companion(Node):
         self.events.emit("UAV_FAILED", reason=reason, task=self.current["id"] if self.current else None)
         self._set("FAILED", reason=reason)
         if self.radio:
+            self._broadcast_status(urgent=True)
             self.radio.enabled = False
 
     # ---------------------------------------------------------------- battery
+    def _request_connected_rth(self) -> None:
+        if self.battery_rth_requested or self.battery.pct > self.cfg["battery"]["critical_pct"]:
+            return
+        self.battery_rth_requested = True
+        self.events.emit("BATTERY_RTH", battery_pct=round(self.battery.pct, 1), coordinated=True)
+        self._broadcast_status(urgent=True)
+
     def _check_battery(self) -> None:
         e, n, z = self._pos()
         need = self.battery.needed_to_reach(dist2((e, n), self.pad), z)
@@ -673,7 +744,7 @@ class Companion(Node):
             return
         self.task_version = version
         incoming = [task for task in payload.get("tasks", [])
-                    if task.get("kind") in ("move", "survey", "land")
+                    if task.get("kind") in ("move", "survey", "land", "recharge")
                     and task["id"] not in self.done_ids and task["id"] != self.motion_done]
         self.events.emit("TASKS_RECEIVED", version=version, tasks=[task["id"] for task in incoming],
                          age_s=round(age_s, 2))
@@ -693,12 +764,12 @@ class Companion(Node):
             self.events.emit("REPORT_ACKED", poi=entry["payload"].get("poi_id"), latency_s=round(latency_s, 2),
                              attempts=entry["attempt"], hops=self.route.hops)
 
-    def _broadcast_status(self) -> None:
+    def _broadcast_status(self, urgent: bool = False) -> None:
         if not self.ap.has_position:
             return
         e, n, z = self._pos()
         body = {"pos": [round(e, 2), round(n, 2), round(z, 2)], "sysid": self.uav["sysid"],
-                "batt": round(self.battery.pct, 2), "state": self.state,
+                "batt": round(self.battery.pct, 2), "state": self.state, "battery_rth": self.battery_rth_requested,
                 "task": self.current["id"] if self.current else None,
                 "queue": [x["id"] for x in self.tasks], "done": self.done_ids,
                 "pending": self.radio.pending if self.radio else 0, "link": self.link_ok,
@@ -711,7 +782,7 @@ class Companion(Node):
                 "endurance_min": self.battery.endurance_min, "recharges": self.recharges,
                 "flight_s": round(self.flight_s, 1),
                 "on_station": self.on_station, "leash": "hold" if self.leash_pos else None}
-        if self.radio and self.state not in ("FAILED",):
+        if self.radio and (self.state != "FAILED" or urgent):
             # The broadcast is how neighbours discover and measure each other: radio_net
             # delivers it over single links only, so a UAV several hops out is invisible to
             # the GCS through it. Those UAVs also send a unicast status along the chain, at
@@ -719,7 +790,7 @@ class Companion(Node):
             # what lets the GCS supervise a surveyor it cannot hear directly.
             self.radio.send("*", "STATUS", body)
             self._status_tick = getattr(self, "_status_tick", 0) + 1
-            if self.route.connected and not self.route.direct_to_gcs and self._status_tick % 2 == 0:
+            if self.route.connected and not self.route.direct_to_gcs and (urgent or self._status_tick % 2 == 0):
                 self.radio.send(self.gcs_id, "STATUS", body)
         msg = String()
         msg.data = dumps(dict(body, t=round(now_s(self), 2), id=self.id))
