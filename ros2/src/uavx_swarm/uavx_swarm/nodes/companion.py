@@ -16,16 +16,17 @@ from ..common import (EVENT_QOS, SENSOR_QOS, EventBus, dist2, dumps, load_scenar
 from ..mission_plan import ARRIVAL_M
 from ..motion_watch import REACHED, STALLED, MoveWatch, WatchParams
 from ..radio_endpoint import DEFAULT_TTL, RadioEndpoint, packet_age_s
-from ..radio_model import load_radio_params
+from ..radio_model import RECONNECT_FRACTION, load_radio_params
 from ..routing import RouteParams, RouteTable
-from ..world_map import WorldMap
+from ..world_map import APRON_OPS_CEILING_M, WorldMap
 
 AIRBORNE = {"TAKEOFF", "NAVIGATE", "SURVEY", "MOVE", "HOLD", "RETURN", "LANDING"}
 WORKING = {"NAVIGATE", "SURVEY", "MOVE", "HOLD"}
 FINAL = {"LANDED", "FAILED", "DONE"}
 LEASHED = {"MOVE", "SURVEY", "HOLD"}
 GROUND = {"BOOT", "PREFLIGHT", "READY", "ARMING"}
-RECONNECT_COMFORT_M = 85.0   # a lost-link reconnect stops once its next hop is this close
+GROUND_STATES = GROUND | {"LANDED", "RECHARGE", "FAILED", "DONE"}
+LEAD_MARGIN_M = 20.0         # two independent flights this close in distance-to-home: SYSID decides
 YIELD_LIMIT_S = 20.0         # an independent flight held this long by certified traffic climbs
 
 DEFAULTS = {
@@ -114,8 +115,11 @@ class Companion(Node):
         self.battery = FakeBattery(cfg["battery"], cfg["cruise_speed_mps"])
         self.map = WorldMap.for_scenario(self.sc)
         self.use_radio = "radio_net" in self.sc["components"]
+        self.r_comm = load_radio_params(self.sc).max_range_m
+        # A lost-link reconnect stops once its next hop is this close (85 m at R_COMM 100 m).
+        self.reconnect_comfort_m = RECONNECT_FRACTION * self.r_comm
         self.route = RouteTable(self.id, self.gcs_id, RouteParams(**(self.sc.get("routing") or {})),
-                                max_range_m=load_radio_params(self.sc).max_range_m)
+                                max_range_m=self.r_comm)
         self.radio = RadioEndpoint(self, self.id, self._on_radio, self._on_acked,
                                    next_hop=self._next_hop, on_any=self._on_any_frame,
                                    on_forward=self._on_forward,
@@ -447,7 +451,7 @@ class Companion(Node):
             return True
         hop = self.route.next_hop
         d = self.route.link_range.get(hop, (0.0, 0.0))[0] if hop else math.inf
-        return d <= RECONNECT_COMFORT_M
+        return d <= self.reconnect_comfort_m
 
     def _independent_alt(self) -> float:
         """Flights home outside GCS control (RETURN, lost-link reconnect) use their own
@@ -592,14 +596,29 @@ class Companion(Node):
         for pid, peer in self.peers.items():
             if t - peer["t"] > 3.0:
                 continue
+            # An aircraft on the ground is no traffic: the scored separation only counts two
+            # airborne aircraft, and on a 6 m pad grid a landed neighbour is always close.
+            if peer.get("state") in GROUND_STATES or float(peer["pos"][2]) < 1.0:
+                continue
+            # Two pad operations on the 6 m pad grid keep the apron spacing, not 20 m.
+            if (self.map is not None and self.map.in_apron_ops(*me)
+                    and self.map.in_apron_ops(*peer["pos"][:3])):
+                continue
             peer_independent = peer.get("state") == "RETURN" or peer.get("reconnecting")
             if independent and peer_independent:
                 # Two aircraft flying home on their own: the one nearer the mast goes first and
                 # opens the gap; the one behind holds. A sysid rule let the right-of-way
                 # aircraft fly straight past the one holding for it (12 m in testing).
-                mine = (dist2(me, self.gcs_pos), self.uav["sysid"])
-                theirs = (dist2(peer["pos"], self.gcs_pos), peer["sysid"])
-                if mine < theirs:
+                # A peer's position is up to a status period old: at 10 m/s it looks ~10 m
+                # further from home than it is, and two aircraft side by side would each think
+                # they lead (a collision in the 14-UAV packet-loss run). Within that margin the
+                # lower SYSID leads.
+                mine_d, theirs_d = dist2(me, self.gcs_pos), dist2(peer["pos"], self.gcs_pos)
+                if abs(mine_d - theirs_d) < LEAD_MARGIN_M:
+                    ahead = self.uav["sysid"] < peer["sysid"]
+                else:
+                    ahead = mine_d < theirs_d
+                if ahead:
                     continue
             elif peer["sysid"] > self.uav["sysid"] and not (independent and not peer_independent):
                 continue
@@ -725,10 +744,14 @@ class Companion(Node):
                 self.ap.goto(e, n, z)
             self.path_goal = None
             return
-        self._fly_to(self.pad, self._independent_alt())
+        over = self._over_pad(min(1.5, 0.5 * self.pad_tol_m))
+        ops = APRON_OPS_CEILING_M if self.map is not None and self.map.apron_ops else None
+        # On a tight pad grid, come down to the apron-operations ceiling under the separation
+        # check above (GUIDED), and LAND only from there.
+        self._fly_to(self.pad, ops if (over and ops is not None) else self._independent_alt())
         # Descend only over the launch pad: LAND holds position on the way down, so the
         # touchdown stays inside the pad tolerance and the pad charger can be used.
-        if self._over_pad(min(1.5, 0.5 * self.pad_tol_m)):
+        if over and (ops is None or self._pos()[2] <= ops + 1.5):
             self.ap.set_mode("LAND")
             self._set("LANDING")
 
@@ -797,8 +820,7 @@ class Companion(Node):
         if now_s(self) - self.recharge_t < float(rc.get("pad_s", 60.0)):
             return
         self.recharges += 1
-        if self.sc["mission"].get("detection_at_gcs"):
-            self.flight_s = 0.0
+        self.flight_s = 0.0             # endurance is per sortie: a fresh pack, a fresh count
         self.battery.reset(float(rc.get("to_pct", 100.0)))
         self.battery_rth_requested = False
         self.return_reason = ""

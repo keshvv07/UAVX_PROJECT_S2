@@ -248,6 +248,7 @@ NavSatFix = _msg("NavSatFix", header=Header, status=NavSatStatus, latitude=0.0, 
 BatteryState = _msg("BatteryState", header=Header, percentage=0.0, present=True, voltage=0.0)
 CameraInfo = _msg("CameraInfo", header=Header, k=lambda: [0.0] * 9, width=0, height=0)
 Image = _msg("Image", header=Header, encoding="rgb8", width=0, height=0, step=0, data=b"")
+LaserScan = _msg("LaserScan", header=Header, ranges=list, range_min=0.0, range_max=100.0)
 Status = _msg("Status", header=Header, armed=False, flying=False, mode=0, external_control=False, failsafe=[])
 GlobalPosition = _msg("GlobalPosition", header=Header, coordinate_frame=0, type_mask=0, latitude=0.0,
                       longitude=0.0, altitude=0.0, velocity=Twist, acceleration_or_force=Twist, yaw=0.0)
@@ -313,7 +314,7 @@ def install(share_dirs=None):
         "geometry_msgs.msg": dict(PoseStamped=PoseStamped, TwistStamped=TwistStamped, Point=Point,
                                   Quaternion=Quaternion, Vector3=Vector3, Pose=Pose, Twist=Twist),
         "sensor_msgs.msg": dict(BatteryState=BatteryState, CameraInfo=CameraInfo, Image=Image,
-                                NavSatFix=NavSatFix, NavSatStatus=NavSatStatus),
+                                LaserScan=LaserScan, NavSatFix=NavSatFix, NavSatStatus=NavSatStatus),
         "ardupilot_msgs.msg": dict(GlobalPosition=GlobalPosition, Status=Status),
         "ardupilot_msgs.srv": dict(ArmMotors=ArmMotors, ModeSwitch=ModeSwitch, Takeoff=Takeoff),
         "rcl_interfaces.srv": dict(GetParameters=GetParameters),

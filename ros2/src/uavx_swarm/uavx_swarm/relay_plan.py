@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .radio_model import RadioParams, predict_pdr, range_for_pdr
+from .radio_model import PLANNING_LINK_FRACTION, RadioParams, predict_pdr, range_for_pdr
 
 LIVE, UNREACHABLE = "LIVE", "UNREACHABLE"
 
@@ -64,7 +64,11 @@ class RelayPlanner:
         climb = abs(self.p.relay_alt_m - float(gcs_pos[2]))
         gcs_reach = range_for_pdr(self.radio, self.p.min_planned_pdr, gcs_link=True)
         flat = math.sqrt(max(gcs_reach ** 2 - climb ** 2, 1.0))
-        self.gcs_hop_m = flat * self.p.spacing_safety
+        # ...and the slant must stay inside the planning link, or a small R_COMM (60 m with a
+        # 50 m climb) plans a first hop that _hop_ok then rejects.
+        cap = self.radio.max_range_m * PLANNING_LINK_FRACTION - 1.0
+        within = math.sqrt(max(cap ** 2 - climb ** 2, 1.0))
+        self.gcs_hop_m = min(flat * self.p.spacing_safety, within)
 
     # ------------------------------------------------------------------ geometry
     def _straight(self, a, b) -> list[tuple]:
@@ -83,7 +87,7 @@ class RelayPlanner:
                  round(a[1] + uy * scale * (first + i * self.hop_m), 1), alt) for i in range(n)]
 
     def _hop_ok(self, a, b, gcs_link: bool) -> bool:
-        return (math.dist(a, b) <= self.radio.max_range_m - 6.0
+        return (math.dist(a, b) <= self.radio.max_range_m * PLANNING_LINK_FRACTION
                 and predict_pdr(self.radio, a, b, gcs_link=gcs_link, world_map=self.map) >= self.p.min_planned_pdr)
 
     def _point_ok(self, p) -> bool:

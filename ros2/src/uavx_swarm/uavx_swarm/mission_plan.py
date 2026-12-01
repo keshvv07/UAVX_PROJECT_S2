@@ -39,6 +39,7 @@ MAX_ALTERNATIVES = 2            # alternative points per aircraft and job before
 ADOPT_STATION_M = 20.0          # a relay stopped this close may keep its spot if the chain allows
 DEFER_RETRY_S = 120.0           # an infeasible job is retried after this, or when the fleet changes
 BLOCKED_ESCALATE_S = 20.0       # no admissible leg for anyone this long: resolve or escalate
+BLOCKED_LONG_S = 90.0           # a return blocked this long flies home independently, charge or not
 HANDOFF_OFFSET_M = 28.0         # a replacement waits this far from a station still occupied
 ROTATE_EXTRA_PCT = 6.0          # rotate a relay out this far above its fold trigger
 
@@ -758,7 +759,10 @@ class ConnectedPlanner:
                        and self.blocked_since.get(uid) is not None
                        and t - self.blocked_since[uid] >= BLOCKED_ESCALATE_S * patience
                        and (ready[uid].battery_rth or ready[uid].batt <= self._fold_needs([ready[uid]])[uid]
-                            + self.p.trigger_margin_pct + ROTATE_EXTRA_PCT)]
+                            + self.p.trigger_margin_pct + ROTATE_EXTRA_PCT
+                            # a large fleet can gridlock its own fold: do not wait for the
+                            # charge to run down before flying home independently
+                            or t - self.blocked_since[uid] >= BLOCKED_LONG_S)]
         for uid in sorted(set(stalled) | set(blocked)):
             u = ready[uid]
             since = self.blocked_since.get(uid, t)
@@ -794,7 +798,9 @@ class ConnectedPlanner:
             return
         self.guard.clear_cache()
         homeward = homeward or {}
-        spans = {u.id: (u.pos, u.pos) for u in fleet.values() if u.airborne}
+        # An aircraft landing (on its own or by command) occupies its whole descent column.
+        spans = {u.id: (u.pos, (u.pos[0], u.pos[1], 0.0)) if u.state == "LANDING" else (u.pos, u.pos)
+                 for u in fleet.values() if u.airborne}
         separated = separated or {}
         protected = {uid: (u.pos, u.pos) for uid, u in separated.items()}
         for uid, u in homeward.items():

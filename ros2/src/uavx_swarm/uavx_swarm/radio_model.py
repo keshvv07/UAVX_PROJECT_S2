@@ -11,6 +11,14 @@ the Gazebo stack and the fast simulator rest on one set of communication assumpt
 With the defaults a healthy link has 85 % PDR at 100 m and nothing beyond 100 m:
 the organisers' 100 m radio range.
 
+R_COMM. The organisers vary the communication range during evaluation, so `max_range_m`
+is R_COMM and nothing else in the stack hard-codes a distance. The link budget is
+calibrated at `reference_range_m` (100 m) and evaluated on the distance scaled by
+reference_range_m / R_COMM, so a healthy link has the same 85 % PDR at R_COMM whatever
+R_COMM is, and nothing beyond it. Planning margins are fractions of R_COMM
+(PLANNING_LINK_FRACTION). Override order: config/radio.yaml, then the scenario's
+`radio:` block, then the R_COMM environment variable (`run_level.sh --r-comm 60`).
+
 Bit error rate. The organisers ask for a bit error rate the evaluator can vary from 0 to 1
 live (Q33), so BER is a first-class impairment here and separate from the channel: a frame
 of `frame_bits` bits survives with probability (1 - BER) ** frame_bits. That makes the
@@ -22,7 +30,27 @@ inverts it, so a control panel can offer the evaluator either quantity.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, fields
+
+# Planned links stay inside this fraction of R_COMM (94 m at the organisers' 100 m): the
+# tracking margin for position error and overshoot. The recovery limit is halfway between
+# it and R_COMM (97 m), and a lost-link reconnect is comfortable at RECONNECT_FRACTION.
+PLANNING_LINK_FRACTION = 0.94
+RECONNECT_FRACTION = 0.85
+R_COMM_ENV = ("R_COMM", "UAVX_R_COMM")
+
+
+def r_comm_override() -> float | None:
+    """R_COMM from the environment (metres), or None. Every node reads the same variable."""
+    for name in R_COMM_ENV:
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            value = float(raw)
+            if not 5.0 <= value <= 5000.0:
+                raise ValueError(f"{name}={raw}: R_COMM must be between 5 and 5000 m")
+            return value
+    return None
 
 
 @dataclass
@@ -30,7 +58,8 @@ class RadioParams:
     tx_power_dbm: float = 12.6
     uav_antenna_gain_dbi: float = 0.0
     gcs_antenna_gain_dbi: float = 0.0
-    max_range_m: float = 100.0
+    max_range_m: float = 100.0          # R_COMM
+    reference_range_m: float = 100.0    # range the link budget below is calibrated for
     path_loss_ref_db: float = 40.0
     path_loss_exponent: float = 2.6
     noise_floor_dbm: float = -90.0
@@ -54,15 +83,23 @@ class RadioParams:
             raise ValueError(f"unknown radio parameters: {sorted(unknown)}")
         return cls(**(data or {}))
 
+    @property
+    def r_comm(self) -> float:
+        return self.max_range_m
+
+    @property
+    def planning_link_m(self) -> float:
+        """Longest link a plan may rely on (94 m at R_COMM 100 m)."""
+        return PLANNING_LINK_FRACTION * self.max_range_m
+
 
 def load_radio_params(scenario: dict) -> RadioParams:
-    """config/radio.yaml, with the scenario's own `radio:` block on top.
+    """config/radio.yaml, the scenario's own `radio:` block on top, then R_COMM from the
+    environment on top of both.
 
     One loader for every node, so the GCS's planner, the companions and
     radio_net's channel can never disagree about the radio they are all reasoning about.
     """
-    import os
-
     import yaml
 
     from .common import share_dir
@@ -72,12 +109,22 @@ def load_radio_params(scenario: dict) -> RadioParams:
         with open(path, encoding="utf-8") as fh:
             base = yaml.safe_load(fh) or {}
     base.update(scenario.get("radio") or {})
+    override = r_comm_override()
+    if override is not None:
+        base["max_range_m"] = override
     return RadioParams.from_dict(base)
+
+
+def _scaled_distance(p: RadioParams, d: float) -> float:
+    """Distance the link budget sees: R_COMM maps onto the calibrated reference range."""
+    if p.max_range_m <= 0 or p.reference_range_m <= 0:
+        return d
+    return d * p.reference_range_m / p.max_range_m
 
 
 def mean_snr_db(p: RadioParams, a, b, gcs_link: bool, extra_loss_db: float = 0.0) -> tuple[float, float]:
     d = max(1.0, math.dist(a, b))
-    path_loss = p.path_loss_ref_db + 10.0 * p.path_loss_exponent * math.log10(d)
+    path_loss = p.path_loss_ref_db + 10.0 * p.path_loss_exponent * math.log10(max(1.0, _scaled_distance(p, d)))
     gain = p.uav_antenna_gain_dbi + (p.gcs_antenna_gain_dbi if gcs_link else p.uav_antenna_gain_dbi)
     rx = p.tx_power_dbm + gain - path_loss - extra_loss_db
     return rx - p.noise_floor_dbm, d
@@ -129,4 +176,6 @@ def range_for_pdr(p: RadioParams, target_pdr: float, gcs_link: bool = False) -> 
     gain = p.uav_antenna_gain_dbi + (p.gcs_antenna_gain_dbi if gcs_link else p.uav_antenna_gain_dbi)
     max_pl = p.tx_power_dbm + gain - p.noise_floor_dbm - snr_needed
     reach = 10 ** ((max_pl - p.path_loss_ref_db) / (10.0 * p.path_loss_exponent))
+    if p.reference_range_m > 0:
+        reach *= p.max_range_m / p.reference_range_m      # undo the R_COMM scaling
     return min(reach, p.max_range_m)

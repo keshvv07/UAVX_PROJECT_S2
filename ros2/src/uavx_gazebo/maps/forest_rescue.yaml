@@ -18,16 +18,20 @@ mission_area:
   x: [-500.0, 500.0]
   y: [-500.0, 500.0]
 
-# Flight envelope the referee enforces: the search area, the transit corridor and the
-# GCS apron, plus margin; 100 m ceiling as in uavx_quad.parm (FENCE_ALT_MAX).
+# Flight envelope (organisers' update, 30 Nov 2026): the forest region, the 100 m open
+# corridor in front of it (x -600..-500, the forest's full width) and the GCS site, the
+# 30 x 42 m apron (x -630..-600, y -21..21). The union is an L-shape, so it is two boxes.
+# 100 m ceiling as in uavx_quad.parm (FENCE_ALT_MAX).
 geofence:
-  x: [-670.0, 550.0]
-  y: [-550.0, 550.0]
+  boxes:
+    - {x: [-600.0, 500.0], y: [-500.0, 500.0]}   # corridor + forest
+    - {x: [-630.0, -600.0], y: [-21.0, 21.0]}    # GCS apron
   z_max: 100.0
 
 gcs:
-  # The antenna is on the mast beside the shelter, not at the apron centre.
-  antenna_m: [-609.0, -26.0, 10.0]
+  # The organisers place the GCS at (-615, 0), the apron centre: the radio node sits there,
+  # 10 m up (the mast height). The physical mast and shelter stay where uavsim draws them.
+  antenna_m: [-615.0, 0.0, 10.0]
   apron:
     center: [-615.0, 0.0]
     size: [30.0, 42.0]

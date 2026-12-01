@@ -98,6 +98,29 @@ Add `--spare` after `--realtime`
 to stage one reserve UAV on the apron side of the GCS. The planner uses it when
 the primary fleet cannot fill a survey and its relay chain.
 
+The 14-UAV GC1 mission has the same practice profile, with light scenery for one GPU:
+
+```bash
+docker compose -f compose.yaml -f compose.gpu.yaml run -d --service-ports sim run gc1 --realtime --seed 42
+docker compose -f compose.yaml -f compose.gpu.yaml run -d --service-ports -e R_COMM=60 sim run gc1 --realtime --seed 42
+```
+
+`gc1.yaml` `scenery:` keeps 300 of the 726 trees (the planner, radio model and referee
+use the same 300), draws the grass as one tile and the boundary posts and trees as
+merged meshes; `sensors:` runs the survey camera at 4 Hz with a 150 m far clip and drops
+the downward rangefinder (the ground is flat, so the EKF height is used).
+
+**Organisers' update (30 Nov 2026).**
+- **R_COMM** is one parameter: `max_range_m` in `config/radio.yaml`, a scenario `radio:` block,
+  or `R_COMM` in the environment (`run_level.sh gc1 --r-comm 60`). Link budget, planning
+  margins (94 % of R_COMM), relay spacing and the referee's range check all follow it.
+- **GCS** at (-615, 0) on the 30 × 42 m apron (x -630..-600, y -21..21).
+- **Geofence**: the forest, the 100 m corridor and the GCS apron (`geofence.boxes` in
+  `maps/forest_rescue.yaml`). Planned paths leave and enter the apron through its front edge.
+- **Pad operations**: the organisers' pads are 6 m apart, so take-off, landing and the hover
+  over a pad (inside the apron, below 40 m) keep 4 m from a neighbour instead of 20 m. The
+  referee reports `min_separation_in_flight_m` (scored) and `min_separation_m` (all pairs).
+
 **5. Run the tests without the simulator**
 
 The offline test suite needs no simulator and no ROS 2 install. From the `ros2` folder:
@@ -119,9 +142,16 @@ EKF noise or the real-time factor, so a Gazebo/SITL run remains the acceptance t
 ```bash
 cd src/uavx_swarm
 python3 tools/model_loop/run.py --seed 42 --spare --creep seed42 --out /tmp/mil_seed42
-python3 tools/model_loop/batch.py --out /tmp/mil --only B0-organizer,S0-spare,S1-uav-failure --seeds 42,7,23
+python3 tools/model_loop/run.py --scenario gc1 --seed 42 --out /tmp/mil_gc1          # 14 UAVs
+python3 tools/model_loop/batch.py --out /tmp/mil --only L5 --seeds 42,7,23           # Level 5 matrix
+python3 tools/model_loop/batch.py --out /tmp/gc1 --only GC1 --seeds 42,7,23          # GC1: 1/2/3 failures, R_COMM 60/150
+python3 tools/report_tables.py /tmp/mil/results.jsonl /tmp/gc1/results.jsonl --out /tmp/report
 python3 tools/compare_runs.py BEFORE_RUN_DIR AFTER_RUN_DIR      # before/after table
 ```
+
+`report_tables.py` writes the Stage 2 report's section 9.2 scenario table, the section 10
+metrics (baseline vs under disturbance, mean ± std), the section 7 disturbance table, the
+section 7.3 performance-vs-failures figure, an R_COMM sweep and connectivity/coverage plots.
 
 During a Gazebo run, `python3 tools/inject_schedule.py S1-uav-failure` plays the same
 disturbance schedule through the control panel (`/api/inject`).

@@ -5,13 +5,15 @@
 #   bash ros2/run_level.sh 4 --gui            # two UAVs + radio, with the Gazebo window
 #   bash ros2/run_level.sh demo3d --seed 42   # 3-D town; inject disturbances from the console
 #   bash ros2/run_level.sh my.yaml            # any scenario file
+#   bash ros2/run_level.sh gc1 --realtime --seed 42 --no-pov   # 14 UAVs, 4 ms practice physics
+#   bash ros2/run_level.sh gc1 --realtime --r-comm 60          # R_COMM changed for one run
 #
 # Each run gets a fresh directory (~/uavx_runs/<name>_<time>/): ArduPilot eeprom and
 # logs, launch.log, events.jsonl, timeseries.csv, packets.csv, images/, map3d.png,
 # map2d.png and summary.json.
 set -uo pipefail
 
-LEVEL="${1:?usage: run_level.sh <0-5 | scenario name | scenario.yaml> [--gui] [--no-pov] [--seed N] [--realtime] [--spare]}"
+LEVEL="${1:?usage: run_level.sh <0-5 | scenario name | scenario.yaml> [--gui] [--no-pov] [--seed N] [--realtime] [--spare] [--r-comm M]}"
 shift
 case "$LEVEL" in 05|level05) LEVEL=5 ;; esac
 GUI=false
@@ -19,6 +21,7 @@ POV=true
 REALTIME=false
 SPARE=false
 SEED=-1
+RCOMM=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --gui) GUI=true ;;
@@ -26,10 +29,15 @@ while [[ $# -gt 0 ]]; do
     --spare) SPARE=true ;;
     --no-pov) POV=false ;;      # skip the drone point-of-view window
     --seed) SEED="${2:?--seed needs a number}"; shift ;;
+    --r-comm) RCOMM="${2:?--r-comm needs a range in metres}"; shift ;;   # R_COMM for this run
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
+if [[ -n "$RCOMM" ]]; then
+  [[ "$RCOMM" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "--r-comm needs a number of metres" >&2; exit 2; }
+  export R_COMM="$RCOMM"        # every node reads it (radio_model.load_radio_params)
+fi
 
 WS="${UAVX_WS:-$HOME/uavx_ws}"
 set +u
@@ -48,13 +56,15 @@ if [[ "$LEVEL" =~ ^[0-9]+$ ]]; then SCENARIO="level$LEVEL"; NAME="level$LEVEL"
 elif [[ -f "$LEVEL" ]]; then SCENARIO="$(realpath "$LEVEL")"; NAME="$(basename "$LEVEL" .yaml)"
 else SCENARIO="$LEVEL"; NAME="$LEVEL"; fi           # a scenario in uavx_swarm/config
 if [[ "$REALTIME" == true ]]; then
-  [[ "$SCENARIO" == level5 ]] || { echo "--realtime is a Level 5 practice configuration" >&2; exit 2; }
-  NAME="level5_practice"
+  [[ "$SCENARIO" == level5 || "$SCENARIO" == gc1 ]] || {
+    echo "--realtime is a Level 5 or GC1 practice configuration" >&2; exit 2; }
+  NAME="${NAME}_practice"
 fi
-if [[ "$SPARE" == true && "$REALTIME" != true ]]; then
+if [[ "$SPARE" == true && ( "$REALTIME" != true || "$SCENARIO" != level5 ) ]]; then
   echo "--spare requires Level 5 --realtime practice" >&2
   exit 2
 fi
+[[ -n "${R_COMM:-}" ]] && NAME="${NAME}_r${R_COMM%.*}"
 RUN_DIR="$HOME/uavx_runs/${NAME}_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$RUN_DIR"
 cd "$RUN_DIR"

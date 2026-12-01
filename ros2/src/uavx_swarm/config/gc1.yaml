@@ -1,14 +1,21 @@
 # GRAND CHALLENGE 1 - 1 km forest search variant
 #
-#   bash ros2/run_level.sh gc1 [--gui] [--seed N]
+#   bash ros2/run_level.sh gc1 [--gui] [--seed N] [--realtime] [--r-comm 100]
 #   control panel: http://localhost:8089
+#
+# --realtime runs the 4 ms / 125 Hz practice physics with the light scenery below (one
+# grass tile, a thinned forest, no rangefinder render pass) for 14 aircraft on one GPU.
 #
 # This variant expands the organisers' 500 m square forest. Q6 describes the original area.
 #
-#   search area ................ 1000 m x 1000 m
+#   search area ................ 1000 m x 1000 m (x and y -500..500, centred on the origin)
+#   GCS ........................ (-615, 0), on the 30 x 42 m apron x -630..-600, y -21..21
+#   geofence ................... forest + the 100 m corridor + the GCS apron (organisers,
+#                                30 Nov 2026), 100 m ceiling
 #   endurance .................. 20 minutes, and the planner adapts if it changes (Q7, Q8)
 #   speed ...................... 10 m/s recommended                         (Q12)
-#   inter-UAV radio range ...... 100 m, hard                                (Q13)
+#   inter-UAV radio range ...... R_COMM = 100 m, hard; a parameter the evaluators change
+#                                (config/radio.yaml max_range_m or --r-comm)  (Q13)
 #   PoI report to the GCS ...... 10 s from detection                        (Q23)
 #   sensors .................... GPS + camera, both mandatory               (Q14)
 #   altitude, FOV, fleet size .. the team's call, to be justified          (Q10, Q17, Q18)
@@ -16,9 +23,9 @@
 #   disturbances ............... UAV failures and comms degradation, injected live from the
 #                                control console only                       (Q31-Q35)
 #
-# T10 sits at the northeast limit of the 15 m PoI inset, 1207 m from the mast.
-# The planned live link uses 13 relays and one surveyor. Survey height is 35 m
-# and the relay stations are at 60 m.
+# T10 sits at the northeast limit of the 15 m PoI inset, 1202 m from the GCS.
+# The planned live link uses 13 relays and one surveyor at R_COMM 100 m. Survey height
+# is 35 m and the relay stations are at 60 m.
 level: 5
 name: gc1_forest_search
 description: >
@@ -28,14 +35,32 @@ description: >
 map: forest_rescue
 world: uavx_forest
 seed: random
-duration_s: 1800
+duration_s: 2100             # work stops at gcs_logic.mission_time_s (1500 s); 14 aircraft need
+                             # the rest to fold home and land on the 6 m pad grid
 panel_port: 8089
 radio_backend: internal
 
-# The organisers' ground station: the antenna is on the mast beside the shelter.
+# The organisers' ground station sits at (-615, 0), the apron centre (organisers, 30 Nov
+# 2026). Its radio node is there, 10 m up; the map's gcs.antenna_m says the same.
 gcs:
   id: gcs
-  position_m: [-609.0, -26.0, 10.0]
+  position_m: [-615.0, 0.0, 10.0]
+
+# Rendering load for 14 cameras on one GPU (applied by the launch file and by every node
+# through WorldMap.for_scenario, so the planner, radio and referee see the same forest):
+scenery:
+  max_trees: 300             # of the organisers' 726, kept evenly spread (farthest-point)
+  single_grass_tile: true    # one textured ground tile instead of 1156
+  merge_posts: true          # the 101 boundary posts as one mesh
+  simple_trees: true         # trees as three merged low-poly meshes, not 2 DAE meshes each
+
+# Per-aircraft sensors. The survey camera is the PoI sensor (Q14); the flat ground makes
+# the downward rangefinder redundant with the autopilot altitude, and dropping it removes
+# a GPU render pass per aircraft (poi_detector falls back to the EKF height).
+sensors:
+  camera_rate_hz: 4
+  camera_far_m: 150
+  rangefinder: false
 
 # Q12: 10 m/s is recommended rather than fixed, so the speed lives with the scenario and
 # the earlier levels keep the 5 m/s they are scored against.
@@ -46,7 +71,9 @@ ap_params:
   WP_ACC: 3.0
   LOIT_SPEED_MS: 10
   RTL_SPEED_MS: 10
-  FENCE_RADIUS: 1400         # metres from each home pad, including the far corners
+  FENCE_RADIUS: 1400         # backstop circle from each home pad (far corner 1231 m); the
+                             # L-shaped mission fence itself is enforced by the planner,
+                             # the companions and the referee (map geofence boxes)
 
 # Fourteen of the apron pads. The GCS assigns the relay and survey roles at run time.
 uavs:

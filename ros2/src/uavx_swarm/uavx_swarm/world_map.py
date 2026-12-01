@@ -33,6 +33,22 @@ import yaml
 # Fallback geofence for a scenario with no map at all (the early levels): the Stage 1
 # operational area. A map overrides it with its own `geofence:` block.
 GEOFENCE = (-200.0, 1100.0, -550.0, 550.0)
+# Paths keep this far inside a non-convex fence: straight legs (position error, overshoot)
+# and A* cells (the planner's own grid).
+FENCE_SEGMENT_MARGIN_M = 2.0
+FENCE_PLAN_MARGIN_M = 3.0
+# Apron operations. The organisers' pads are 6 m apart (uavsim: "must clear 2x the biggest
+# footprint"), so take-off, landing and the hover over a pad cannot keep the 20 m in-flight
+# separation from a neighbour on the next pad. Inside the apron (+ margin) and below this
+# ceiling, two aircraft keep APRON_OPS_SEPARATION_M instead; everywhere else the full
+# separation applies. Only maps whose pads are closer than APRON_OPS_PAD_SPACING_M use it.
+APRON_OPS_CEILING_M = 40.0
+APRON_OPS_MARGIN_M = 3.0
+APRON_OPS_SEPARATION_M = 4.0
+APRON_OPS_PAD_SPACING_M = 20.0
+# The margin test looks at the corners and edge midpoints of a square around the point: a
+# square (not a circle) is what reliably catches the fence's concave corner at the apron.
+_SQUARE8 = ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0))
 
 
 def _gazebo_share() -> str:
@@ -149,10 +165,38 @@ class Canopy:
                                         color=tuple(s.get("color", (0.18, 0.38, 0.16)))))
         self.trees: list[tuple[float, float, int]] = [
             (float(t[0]), float(t[1]), int(t[2]) if len(t) > 2 else 0) for t in (data.get("trees") or [])]
-        self._grid: dict[tuple[int, int], list[int]] = {}
         self._max_r = max((s.radius_m for s in self.species), default=0.0)
+        self._index()
+
+    def _index(self) -> None:
+        self._grid: dict[tuple[int, int], list[int]] = {}
         for i, (x, y, _) in enumerate(self.trees):
             self._grid.setdefault((int(x // self.CELL_M), int(y // self.CELL_M)), []).append(i)
+
+    def thin(self, keep: int) -> None:
+        """Keep `keep` trees spread evenly over the forest (deterministic farthest-point
+        sampling, organiser order preserved). Fewer trees means less for every camera and
+        the physics broad-phase to process; the Gazebo scenery is thinned to the same set
+        (practice_world.lighten_scenery), so planner, radio, referee and world agree."""
+        keep = int(keep)
+        if keep <= 0 or keep >= len(self.trees):
+            return
+        pts = self.trees
+        cx = sum(p[0] for p in pts) / len(pts)
+        cy = sum(p[1] for p in pts) / len(pts)
+        first = min(range(len(pts)), key=lambda i: (pts[i][0] - cx) ** 2 + (pts[i][1] - cy) ** 2)
+        chosen = [first]
+        dmin = [(p[0] - pts[first][0]) ** 2 + (p[1] - pts[first][1]) ** 2 for p in pts]
+        while len(chosen) < keep:
+            i = max(range(len(pts)), key=dmin.__getitem__)
+            chosen.append(i)
+            xi, yi = pts[i][0], pts[i][1]
+            for j, p in enumerate(pts):
+                d = (p[0] - xi) ** 2 + (p[1] - yi) ** 2
+                if d < dmin[j]:
+                    dmin[j] = d
+        self.trees = [pts[i] for i in sorted(chosen)]
+        self._index()
 
     def __bool__(self) -> bool:
         return bool(self.trees)
@@ -262,15 +306,38 @@ class WorldMap:
                              float(area["y"][0]), float(area["y"][1])) if area else None
         fence = data.get("geofence") or {}
         if fence:
-            self.geofence = (float(fence["x"][0]), float(fence["x"][1]),
-                             float(fence["y"][0]), float(fence["y"][1]))
+            # Either one box (x, y) or a union of boxes: the organisers' fence is the forest,
+            # the open corridor and the GCS apron (an L-shape, not one rectangle).
+            boxes = fence.get("boxes") or [{"x": fence["x"], "y": fence["y"]}]
+            self.fence_boxes = [(float(b["x"][0]), float(b["x"][1]), float(b["y"][0]), float(b["y"][1]))
+                                for b in boxes]
             self.fence_alt_m = float(fence.get("z_max", 100.0))
         else:
-            self.geofence = GEOFENCE
+            self.fence_boxes = [GEOFENCE]
             self.fence_alt_m = 100.0
+        # Bounding box of the fence (view extents, A* grid bounds).
+        self.geofence = (min(b[0] for b in self.fence_boxes), max(b[1] for b in self.fence_boxes),
+                         min(b[2] for b in self.fence_boxes), max(b[3] for b in self.fence_boxes))
         gcs = data.get("gcs") or {}
         self.gcs_antenna_m = [float(v) for v in gcs["antenna_m"]] if gcs.get("antenna_m") else None
         self.pads: list[list[float]] = [[float(p[0]), float(p[1])] for p in (gcs.get("pads") or [])]
+        apron = gcs.get("apron") or {}
+        self.apron_box = None
+        if apron.get("center") and apron.get("size"):
+            (ax, ay), (al, aw) = apron["center"][:2], apron["size"][:2]
+            self.apron_box = (float(ax) - float(al) / 2, float(ax) + float(al) / 2,
+                              float(ay) - float(aw) / 2, float(ay) + float(aw) / 2)
+        spacing = min((math.dist(a, b) for i, a in enumerate(self.pads) for b in self.pads[i + 1:]),
+                      default=math.inf)
+        self.apron_ops = self.apron_box is not None and spacing < APRON_OPS_PAD_SPACING_M
+
+    def in_apron_ops(self, x: float, y: float, z: float) -> bool:
+        """A take-off / landing / pad hover inside the apron (see APRON_OPS_CEILING_M)."""
+        if not self.apron_ops or z > APRON_OPS_CEILING_M:
+            return False
+        x0, x1, y0, y1 = self.apron_box
+        m = APRON_OPS_MARGIN_M
+        return x0 - m <= x <= x1 + m and y0 - m <= y <= y1 + m
 
     # ------------------------------------------------------------------ loading
     @classmethod
@@ -284,7 +351,15 @@ class WorldMap:
 
     @staticmethod
     def for_scenario(scenario: dict):
-        return WorldMap.load(scenario["map"]) if scenario.get("map") else None
+        """The scenario's map, with the scenario's scenery settings applied (scenery.max_trees).
+        Every node and the launch file go through here, so they all see the same forest."""
+        if not scenario.get("map"):
+            return None
+        m = WorldMap.load(scenario["map"])
+        max_trees = (scenario.get("scenery") or {}).get("max_trees")
+        if max_trees:
+            m.canopy.thin(int(max_trees))
+        return m
 
     # ------------------------------------------------------------------ queries
     def blocked(self, x: float, y: float, z: float, margin: float = 0.0, obstacles=None) -> bool:
@@ -303,9 +378,33 @@ class WorldMap:
         x0, x1, y0, y1 = self.mission_area
         return x0 - margin <= x <= x1 + margin and y0 - margin <= y <= y1 + margin
 
-    def inside_fence(self, x: float, y: float, z: float = 0.0) -> bool:
-        x0, x1, y0, y1 = self.geofence
-        return x0 <= x <= x1 and y0 <= y <= y1 and z <= self.fence_alt_m
+    def _in_boxes(self, x: float, y: float) -> bool:
+        return any(x0 <= x <= x1 and y0 <= y <= y1 for x0, x1, y0, y1 in self.fence_boxes)
+
+    def inside_fence(self, x: float, y: float, z: float = 0.0, margin: float = 0.0) -> bool:
+        """Inside the geofence (the union of its boxes) and under its ceiling. With a margin,
+        the square of half-size `margin` around the point must be inside too (its corners and
+        edge midpoints are tested, which also catches a concave corner of the fence)."""
+        if z > self.fence_alt_m:
+            return False
+        if margin <= 0.0:
+            return self._in_boxes(x, y)
+        return self._in_boxes(x, y) and all(self._in_boxes(x + margin * cx, y + margin * cy)
+                                            for cx, cy in _SQUARE8)
+
+    @property
+    def fence_is_convex(self) -> bool:
+        return len(self.fence_boxes) <= 1
+
+    def segment_in_fence(self, a, b, margin: float = 0.0, step: float = 2.0) -> bool:
+        """Does the horizontal segment a-b stay inside the fence? (A single box is convex, so
+        its endpoints decide; a union of boxes is sampled every `step` metres.)"""
+        if self.fence_is_convex and margin <= 0.0:
+            return self._in_boxes(a[0], a[1]) and self._in_boxes(b[0], b[1])
+        d = math.dist(a[:2], b[:2])
+        n = max(1, int(math.ceil(d / step)))
+        return all(self.inside_fence(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, -1e9, margin)
+                   for i in range(n + 1))
 
     def los_loss_db(self, a, b, step: float = 2.0) -> float:
         """Extra path loss (dB) of the 3-D radio path a-b: every obstacle it crosses, plus foliage."""
@@ -329,6 +428,9 @@ class WorldMap:
         return bool(self.canopy) and self.canopy.top_m + clearance >= alt
 
     def segment_clear(self, a, b, alt: float, clearance: float, obstacles=None) -> bool:
+        # A non-convex fence (forest + corridor + apron) can be left between two inside points.
+        if not self.fence_is_convex and not self.segment_in_fence(a, b, FENCE_SEGMENT_MARGIN_M):
+            return False
         obs = [o for o in (obstacles if obstacles is not None else self._relevant(alt, clearance))
                if o.near_segment(a, b, clearance)]
         canopy = self._canopy_relevant(alt, clearance)
@@ -360,7 +462,9 @@ class WorldMap:
         """
         start, goal = (float(start[0]), float(start[1])), (float(goal[0]), float(goal[1]))
         obs = self._relevant(alt, clearance)
-        if not obs and not self._canopy_relevant(alt, clearance):
+        fenced = not self.fence_is_convex
+        if (not obs and not self._canopy_relevant(alt, clearance)
+                and (not fenced or self.segment_in_fence(start, goal, FENCE_SEGMENT_MARGIN_M))):
             return [goal]
         if self.segment_clear(start, goal, alt, clearance, obs):
             return [goal]
@@ -384,7 +488,8 @@ class WorldMap:
             k = (i, j)
             if k not in free_cache:
                 x, y = centre(i, j)
-                free_cache[k] = self.free_at(x, y, alt, clearance, obs)
+                free_cache[k] = (self.free_at(x, y, alt, clearance, obs)
+                                 and (not fenced or self.inside_fence(x, y, -1e9, FENCE_PLAN_MARGIN_M)))
             return free_cache[k]
 
         s, g = cell_of(start), cell_of(goal)

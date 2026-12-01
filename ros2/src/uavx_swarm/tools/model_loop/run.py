@@ -1,6 +1,8 @@
 """Model-in-the-loop run of a UAV-X mission: the real nodes, kinematic aircraft.
 
     python3 tools/model_loop/run.py --seed 42 --spare --creep seed42 --out /tmp/mil_seed42
+    python3 tools/model_loop/run.py --scenario gc1 --seed 42 --out /tmp/mil_gc1     # 14 UAVs
+    python3 tools/model_loop/run.py --scenario gc1 --r-comm 60 --out /tmp/mil_gc1_r60
 
 Runs companion x N, gcs, radio_net, scenario_manager and mission_monitor from this
 package (or from --package for an older copy of it) on a simulated clock, with
@@ -33,37 +35,57 @@ CREEP = {
     # Pre-arm ground slide measured in the seed-42 practice run (timeseries.csv truth):
     # uav6 moved 15.6 m south-east in 575 s on its pad; uav1-5 about 1.6-2.0 m east in 35 s.
     "seed42": {"uav6": (0.0212, -0.0167), "*": (0.05, 0.0)},
+    # Every aircraft slides 5 cm/s east on its pad until its first take-off window (35 s).
+    "pads": {"*": (0.05, 0.0)},
     "none": {},
 }
+SCENARIOS = ("level5", "gc1")
 
 
-def practice_scenario(load_scenario, spare: bool, pad_s: float | None) -> dict:
-    """The effective Level 5 practice scenario, built the way uavx.launch.py builds it."""
-    sc = load_scenario("level5")
+def practice_scenario(load_scenario, spare: bool, pad_s: float | None, name: str = "level5",
+                      r_comm: float | None = None) -> dict:
+    """The effective practice scenario, built the way uavx.launch.py builds it."""
+    sc = load_scenario(name)
     sc["physics_step_s"] = 0.004
     sc["ap_params"]["SCHED_LOOP_RATE"] = 125
     if pad_s is not None:
         sc["companion"]["recharge"]["pad_s"] = float(pad_s)
     if spare:
+        if name != "level5":
+            raise ValueError("--spare is a Level 5 option")
         sc["name"] = "forest_5_uavs_with_reserve"
         sc["uavs"].append({"id": "uav6", "sysid": 6, "instance": 5, "pad_m": [-380.0, 32.0],
                            "cruise_alt_m": 50.0, "color": [0.45, 0.65, 0.95], "reserve": True})
+    if r_comm is not None:
+        sc["radio"] = dict(sc.get("radio") or {}, max_range_m=float(r_comm))
     return sc
+
+
+def common_r_comm(sc: dict) -> float:
+    from uavx_swarm.radio_model import load_radio_params
+    return load_radio_params(sc).max_range_m
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--package", default=os.path.dirname(os.path.dirname(HERE)),
                     help="directory holding the uavx_swarm python package (default: this checkout)")
+    ap.add_argument("--scenario", default="level5", choices=SCENARIOS)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--spare", action="store_true")
     ap.add_argument("--pad-s", type=float, default=None, help="override recharge.pad_s (default: scenario)")
-    ap.add_argument("--creep", default="seed42", choices=sorted(CREEP))
+    ap.add_argument("--r-comm", type=float, default=None, help="R_COMM in metres (default: config/radio.yaml)")
+    ap.add_argument("--creep", default=None, choices=sorted(CREEP),
+                    help="pad slide model (default: seed42 for level5, pads for gc1)")
     ap.add_argument("--disturb", default="[]", help="JSON list of {mission_t, type, ...} console injections")
     ap.add_argument("--duration", type=float, default=None, help="stop after this much sim time")
     ap.add_argument("--out", required=True)
     ap.add_argument("--label", default="")
     args = ap.parse_args(argv)
+    if args.creep is None:
+        args.creep = "seed42" if args.scenario == "level5" else "pads"
+    if args.r_comm is not None:
+        os.environ["R_COMM"] = f"{args.r_comm:g}"     # what run_level.sh --r-comm does
 
     bus = rosstub.install({"uavx_swarm": args.package,
                            "uavx_gazebo": os.path.join(os.path.dirname(args.package), "uavx_gazebo")})
@@ -74,7 +96,7 @@ def main(argv=None) -> int:
 
     os.makedirs(args.out, exist_ok=True)
     bus.log_fh = open(os.path.join(args.out, "launch.log"), "w", encoding="utf-8")
-    sc = practice_scenario(common.load_scenario, args.spare, args.pad_s)
+    sc = practice_scenario(common.load_scenario, args.spare, args.pad_s, args.scenario, args.r_comm)
     sc_path = os.path.join(args.out, "practice.yaml")
     with open(sc_path, "w", encoding="utf-8") as fh:
         yaml.safe_dump(sc, fh, sort_keys=False)
@@ -96,7 +118,7 @@ def main(argv=None) -> int:
 
     def locate_markers(rgb, intrinsics, e0, n0, height, yaw, min_area=120):
         """Footprint check from truth, geolocated through the aircraft's own estimate."""
-        uid = index.get(int(round(float(rgb[4, 4, 0]) / 20.0)))
+        uid = index.get(int(rgb[4, 4, 0]))
         if uid is None:
             return []
         truth = vehicles[uid].pos
@@ -109,6 +131,11 @@ def main(argv=None) -> int:
         return found
 
     camera_vision.locate_markers = locate_markers
+    detectors = "poi_detector" in sc["components"]
+    if detectors:
+        # Per-aircraft vision (GC1): the real poi_detector node, fed the same truth footprint.
+        from uavx_swarm.nodes import poi_detector
+        poi_detector.locate_markers = locate_markers
     scenario_manager.ScenarioManager._spawn_marker = lambda self, poi, retries=5: (
         self.spawned.add(poi["id"]), appeared.__setitem__(poi["id"], poi["pos_m"][:2]))
     scenario_manager.ScenarioManager._force_disarm = lambda self, uav: vehicles[uav["id"]].force_disarm()
@@ -126,6 +153,8 @@ def main(argv=None) -> int:
     make(gcs.Gcs)
     for u in sc["uavs"]:
         make(companion.Companion, uav_id=u["id"])
+        if detectors:
+            make(poi_detector.PoiDetector, uav_id=u["id"])
 
     # ---------------------------------------------------------------- console disturbances
     pending = sorted(json.loads(args.disturb), key=lambda d: d["mission_t"])
@@ -147,7 +176,7 @@ def main(argv=None) -> int:
         bus.run_until(t, stop=lambda: monitor.done)
         states = {u: vehicles[u].pos[2] for u in vehicles}
         print(f"sim {bus.t:7.1f} s  wall {time.time() - wall0:6.1f} s  alt "
-              + " ".join(f"{u[-1]}:{z:4.0f}" for u, z in states.items()), flush=True)
+              + " ".join(f"{u[3:]}:{z:3.0f}" for u, z in states.items()), flush=True)
     if not monitor.done:
         monitor._finish("harness time limit")
     wall = time.time() - wall0
@@ -159,6 +188,8 @@ def main(argv=None) -> int:
     with open(os.path.join(args.out, "harness.json"), "w", encoding="utf-8") as fh:
         json.dump({"harness": "model-in-the-loop (real uavx_swarm nodes, kinematic aircraft)",
                    "label": args.label, "package": args.package, "git_head": commit, "seed": args.seed,
+                   "scenario": args.scenario, "fleet": len(sc["uavs"]),
+                   "r_comm_m": common_r_comm(sc),
                    "spare": args.spare, "creep": args.creep, "disturbances": json.loads(args.disturb),
                    "sim_s": round(bus.t, 1), "wall_s": round(wall, 1),
                    "not_modelled": ["rotor and attitude dynamics", "EKF noise", "wind", "contact",

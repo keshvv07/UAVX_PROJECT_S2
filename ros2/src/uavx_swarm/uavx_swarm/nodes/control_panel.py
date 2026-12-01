@@ -39,6 +39,7 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from ..common import EVENT_QOS, LATCHED_QOS, EventBus, dumps, load_scenario, now_s, spin
+from ..radio_model import load_radio_params
 from ..world_map import WorldMap
 
 # Only these may be injected from the panel: every one is a disturbance the scenario format
@@ -69,6 +70,7 @@ class ControlPanel(Node):
         host = str(self.sc.get("panel_host", "0.0.0.0"))
         self.events = EventBus(self, "panel")
         self.map = WorldMap.for_scenario(self.sc)
+        self.r_comm = load_radio_params(self.sc).max_range_m
         self.gcs_pos = tuple(self.sc["gcs"]["position_m"])
         self.uav_ids = [u["id"] for u in self.sc["uavs"]]
         self.colors = {u["id"]: [round(c, 3) for c in list(u["color"])[:3]] for u in self.sc["uavs"]}
@@ -205,6 +207,8 @@ class ControlPanel(Node):
                 "relay_changes": list(self.relay_changes),
                 "area": area,
                 "geofence": list(self.map.geofence) if self.map else None,
+                "geofence_boxes": [list(b) for b in self.map.fence_boxes] if self.map else None,
+                "r_comm_m": self.r_comm,
                 "trees": self.map.canopy.count if self.map else 0,
                 "scenario": {"name": self.sc.get("name"), "level": self.sc.get("level"),
                              "duration_s": self.sc.get("duration_s"), "map": self.sc.get("map")},
@@ -474,6 +478,11 @@ function draw(){
     cx.fillStyle = "#6e7681"; cx.font = "11px sans-serif";
     cx.fillText(`${(a[1]-a[0]).toFixed(0)} x ${(a[3]-a[2]).toFixed(0)} m search area`, X(a[0])+6, Y(a[3])+14);
   }
+  // geofence: the union of its boxes (forest + corridor + GCS apron), dashed red outline
+  (S.geofence_boxes||[]).forEach(b => {
+    cx.strokeStyle = "rgba(248,81,73,.55)"; cx.setLineDash([6,4]); cx.lineWidth = 1;
+    cx.strokeRect(X(b[0]), Y(b[3]), (b[1]-b[0])*s, (b[3]-b[2])*s); cx.setLineDash([]);
+  });
   const pos = {}; (S.uavs||[]).forEach(u => { if (u.pos) pos[u.id] = u.pos; });
   if (S.gcs) pos[S.gcs.id] = S.gcs.pos;
   (S.links||[]).forEach(l => {
@@ -515,8 +524,9 @@ function draw(){
     cx.beginPath(); cx.moveTo(X(g[0]), Y(g[1])-7); cx.lineTo(X(g[0])-6, Y(g[1])+4);
     cx.lineTo(X(g[0])+6, Y(g[1])+4); cx.closePath(); cx.fill();
     cx.strokeStyle = "rgba(139,148,158,.45)"; cx.setLineDash([4,4]);
-    cx.beginPath(); cx.arc(X(g[0]), Y(g[1]), 100*s, 0, 7); cx.stroke(); cx.setLineDash([]);
-    cx.fillStyle = "#8b949e"; cx.font = "10px sans-serif"; cx.fillText("GCS", X(g[0])+9, Y(g[1])+10);
+    cx.beginPath(); cx.arc(X(g[0]), Y(g[1]), (S.r_comm_m||100)*s, 0, 7); cx.stroke(); cx.setLineDash([]);
+    cx.fillStyle = "#8b949e"; cx.font = "10px sans-serif";
+    cx.fillText(`GCS  R_COMM ${(S.r_comm_m||100).toFixed(0)} m`, X(g[0])+9, Y(g[1])+10);
   }
   (S.uavs||[]).forEach(u => {
     if (!u.pos) return;
