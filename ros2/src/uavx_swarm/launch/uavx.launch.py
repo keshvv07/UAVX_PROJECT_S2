@@ -122,7 +122,7 @@ def _launch(context):
             raise ValueError("Real-time practice requires scenario:=level5")
         scenario["physics_step_s"] = 0.004
         scenario["ap_params"]["SCHED_LOOP_RATE"] = 125
-        scenario["companion"]["recharge"]["pad_s"] = 25.0
+        # Practice keeps the scenario's pad charge (level5.yaml: 90 s on the launch pad).
         if spare:
             scenario["name"] = "forest_5_uavs_with_reserve"
             scenario["uavs"].append({

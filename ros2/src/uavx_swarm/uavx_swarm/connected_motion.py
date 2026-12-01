@@ -36,12 +36,27 @@ class MotionGate:
         # Per-plan memoization lives on this instance and is cleared at each batch.
         self.link_safe = lru_cache(maxsize=4096)(self._link_safe)
         self.pair_safe = lru_cache(maxsize=4096)(self._pair_safe)
+        self.link_live = lru_cache(maxsize=4096)(self._link_live)
+
+    def clear_cache(self) -> None:
+        self.link_safe.cache_clear()
+        self.pair_safe.cache_clear()
+        self.link_live.cache_clear()
 
     def _link_safe(self, a: Span, b: Span, gcs_link: bool = False) -> bool:
         if any(math.dist(p, q) > self.max_link_m for p in a for q in b):
             return False
         return all(predict_pdr(self.relay.radio, p, q, gcs_link, self.relay.map)
                    >= self.relay.p.min_planned_pdr
+                   for p in samples(a, 8.0) for q in samples(b, 8.0))
+
+    def _link_live(self, a: Span, b: Span, gcs_link: bool = False) -> bool:
+        """A link the radio itself would hold up (range cutoff, link-up PDR), without the
+        planning margin. Used only to protect working radio paths while healing."""
+        radio = self.relay.radio
+        if any(math.dist(p, q) > radio.max_range_m - 0.5 for p in a for q in b):
+            return False
+        return all(predict_pdr(radio, p, q, gcs_link, self.relay.map) >= radio.link_up_pdr
                    for p in samples(a, 8.0) for q in samples(b, 8.0))
 
     def _link_recovers(self, move: Span, peer: Span, gcs_link: bool) -> bool:
@@ -94,12 +109,9 @@ class MotionGate:
             return False
         return all(world.free_at(*p, max(0.0, clearance_m - 2.0)) for p in points)
 
-    def allows(self, spans: dict[str, Span], mover: str, protected=()) -> bool:
-        movement = spans[mover]
-        if not all(self.pair_safe(movement, other) for other in protected):
-            return False
-        if not all(self.pair_safe(movement, other) for uid, other in spans.items() if uid != mover):
-            return False
+    def reach(self, spans: dict[str, Span], mover: str | None = None, live: bool = False) -> set[str]:
+        """Aircraft connected to the GCS over all of their spans: through certified planning
+        links, or with `live` through links the radio would keep up."""
         root = (self.gcs, self.gcs)
         reached = set()
         frontier = [(None, root)]
@@ -109,9 +121,57 @@ class MotionGate:
             for uid, span in spans.items():
                 if uid in reached:
                     continue
-                if (self.link_safe(parent, span, gcs_link)
-                    or (uid == mover and self._link_recovers(span, parent, gcs_link))
-                    or (parent_id == mover and self._link_recovers(parent, span, gcs_link))):
+                if live:
+                    linked = self.link_live(parent, span, gcs_link)
+                else:
+                    linked = (self.link_safe(parent, span, gcs_link)
+                              or (mover is not None and uid == mover
+                                  and self._link_recovers(span, parent, gcs_link))
+                              or (mover is not None and parent_id == mover
+                                  and self._link_recovers(parent, span, gcs_link)))
+                if linked:
                     reached.add(uid)
                     frontier.append((uid, span))
-        return len(reached) == len(spans)
+        return reached
+
+    def allows(self, spans: dict[str, Span], mover: str, protected=(), heal: bool = False) -> bool:
+        """Admit `mover`'s span if separation holds and every aircraft stays connected.
+
+        With `heal`, a formation the planning model already shows split (a position error,
+        a relay that left on its own) does not freeze everybody. A move is then admitted
+        only if it keeps every aircraft connected through certified links still connected,
+        never cuts a radio path that is live now (range cutoff and link-up PDR, without the
+        planning margin), and, for a mover that is cut off, closes on the connected part.
+        In the seed-42 run the strict rule rejected every home leg from t=936 s because a
+        14 m estimate error put UAV4-UAV6 at 100.3 m in the model.
+        """
+        movement = spans[mover]
+        if not all(self.pair_safe(movement, other) for other in protected):
+            return False
+        if not all(self.pair_safe(movement, other) for uid, other in spans.items() if uid != mover):
+            return False
+        reached = self.reach(spans, mover)
+        if len(reached) == len(spans):
+            return True
+        if not heal:
+            return False
+        # Heal only a formation that is split at the aircraft's present positions. Long legs
+        # still in progress can make a whole formation look split span by span; that case
+        # keeps the strict rule.
+        static = {uid: (span[0], span[0]) for uid, span in spans.items()}
+        certified_now = self.reach(static, None)
+        if len(certified_now) == len(spans):
+            return False
+        if not (certified_now - {mover}) <= reached:
+            return False                     # it would cut off a certified aircraft
+        live_now = self.reach(static, live=True)
+        live_after = self.reach(spans, live=True)
+        if not (live_now - {mover}) <= live_after:
+            return False                     # it would cut a radio path that works now
+        if mover in live_now:
+            return mover in live_after and (mover not in certified_now or mover in reached)
+        start = movement[0]
+        anchors = [self.gcs] + [spans[uid][0] for uid in live_now]
+        gap_now = min(math.dist(start, a) for a in anchors)
+        gap_end = min(math.dist(movement[1], a) for a in anchors)
+        return gap_end < gap_now - 1.0

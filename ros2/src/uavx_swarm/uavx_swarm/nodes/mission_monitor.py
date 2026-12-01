@@ -28,6 +28,8 @@ from std_msgs.msg import String
 from ..common import EVENT_QOS, LATCHED_QOS, SENSOR_QOS, dist2, dist3, load_scenario, now_s
 from ..routing import reachable_nodes
 from ..forest_metrics import forest_scores, relay_history
+from ..referee_checks import (completion_time, depleted_aircraft, hop_losses, landing_summary,
+                              latency_summary, loss_split, task_delivery)
 from ..world_map import WorldMap
 
 FINAL = {"LANDED", "FAILED", "DONE"}
@@ -44,6 +46,8 @@ class MissionMonitor(Node):
         self.run_dir = self.get_parameter("run_dir").value
         os.makedirs(self.run_dir, exist_ok=True)
         self.uavs = [u["id"] for u in self.sc["uavs"]]
+        self.pads = {u["id"]: tuple(u["pad_m"][:2]) for u in self.sc["uavs"]}
+        self.touchdowns: dict[str, list] = {u: [] for u in self.uavs}
         self.gcs_id = self.sc["gcs"].get("id", "gcs")
         self.gcs_pos = tuple(self.sc["gcs"]["position_m"])
         self.use_radio = "radio_net" in self.sc["components"]
@@ -62,6 +66,7 @@ class MissionMonitor(Node):
         self.unexpected_route_down_s = {u: 0.0 for u in self.uavs}
         self.unexpected_down_now: set[str] = set()
         self.console_affected_routes: set[str] = set()
+        self.console_episode: set[str] = set()
         self.route_track: dict[str, list] = {u: [] for u in self.uavs}
         self.owner_conflicts: list[dict] = []
         self.min_sep = math.inf
@@ -135,6 +140,13 @@ class MissionMonitor(Node):
         self.events.append(ev)
         self.ev_fh.write(json.dumps(ev) + "\n")
         self.ev_fh.flush()
+        if ev.get("type") == "LANDED" and ev.get("src") in self.touchdowns:
+            # Judge the landing by where Gazebo has the aircraft, not where it thinks it is.
+            truth = self.truth.get(ev["src"])
+            self.touchdowns[ev["src"]].append({"t": ev.get("t"), "truth": None if truth is None else truth[:3],
+                                               "battery_pct": ev.get("battery_pct"),
+                                               "estimate_error_m": ev.get("pad_error_m"),
+                                               "reason": ev.get("reason")})
 
     def _on_clock(self, msg: String) -> None:
         try:
@@ -216,7 +228,13 @@ class MissionMonitor(Node):
                 routed = not self.use_radio or (u in reach and bool(st.get("connected")))
                 if routed:
                     self.route_s[u] += dt
-                if self.use_radio and not routed and u not in self.console_affected_routes:
+                    self.console_episode.discard(u)
+                elif u in self.console_affected_routes:
+                    # A loss that began under a console impairment stays attributed to it until
+                    # the route is back, even while the aircraft flies in to reconnect.
+                    self.console_episode.add(u)
+                if self.use_radio and not routed and u not in self.console_affected_routes \
+                        and u not in self.console_episode:
                     self.unexpected_route_down_s[u] += dt
                     if u not in self.unexpected_down_now:
                         self.unexpected_down_now.add(u)
@@ -318,8 +336,14 @@ class MissionMonitor(Node):
 
     def _metrics(self) -> dict:
         m: dict = {"sim_time_s": round(now_s(self), 1), "wall_time_s": round(time.time() - self.t_start_wall, 1)}
-        m["real_time_factor"] = round(m["sim_time_s"] / max(m["wall_time_s"], 1e-3), 2)
+        m["real_time_factor"] = round(m["sim_time_s"] / max(m["wall_time_s"], 1e-3), 3)
         m["uavs"] = {}
+        tol = float(self.sc["pass"].get("pad_error_m", 3.0))
+        landing = landing_summary(self.touchdowns, self.pads,
+                                  {u: self.status.get(u, {}).get("state") for u in self.uavs},
+                                  {u: self.truth[u][:3] for u in self.uavs if u in self.truth}, tol)
+        m["landing"] = {"pad_tolerance_m": tol, "per_uav": landing}
+        m["battery_depleted"] = depleted_aircraft(self.touchdowns, self.events)
         for u in self.uavs:
             landed = self._ev("LANDED", u)
             failed = self._ev("UAV_FAILED", u)
@@ -330,7 +354,10 @@ class MissionMonitor(Node):
                 "airborne_s": round(self.airborne_s[u], 1),
                 "max_speed_mps": round(self.max_speed[u], 2),
                 "max_alt_m": round(self.max_alt[u], 1),
-                "pad_error_m": landed[-1].get("pad_error_m") if landed else None,
+                # truth at the last touchdown; the aircraft's own figure is kept beside it
+                "pad_error_m": landing[u]["final_error_m"],
+                "pad_error_estimate_m": landed[-1].get("pad_error_m") if landed else None,
+                "landings": len(landed),
                 "failed": bool(failed),
                 "tasks_done": [e["task"] for e in self._ev("TASK_DONE", u)],
             }
@@ -342,7 +369,9 @@ class MissionMonitor(Node):
             flights = [e["flight_s"] for e in landed if e.get("flight_s") is not None]
             if st.get("flight_s") is not None:
                 flights.append(st["flight_s"])
-            used = None if st.get("batt") is None else round(100.0 - float(st["batt"]), 1)
+            # cumulative use across recharges when the companion reports it
+            used = (round(float(st["used_pct"]), 1) if st.get("used_pct") is not None
+                    else None if st.get("batt") is None else round(100.0 - float(st["batt"]), 1))
             m["uavs"][u].update(
                 endurance_min=endurance,
                 battery_used_pct=used,
@@ -397,8 +426,11 @@ class MissionMonitor(Node):
         if self.sc["mission"].get("detection_at_gcs"):
             m.update(forest_scores(pois, self.gcs_id))
         done_events = self._ev("TASK_DONE")
+        # Full mission completion time exists only when every required PoI was completed.
+        m["mission_completion_time_s"] = completion_time(pois, [e["t"] for e in done_events], self.t_first_airborne)
         if done_events and self.t_first_airborne:
-            m["mission_completion_time_s"] = round(max(e["t"] for e in done_events) - self.t_first_airborne, 1)
+            m["last_task_done_since_first_airborne_s"] = round(max(e["t"] for e in done_events)
+                                                               - self.t_first_airborne, 1)
         # Q42: mission start and completion times, on the mission clock the scenario sets
         last_done = max((e["t"] for e in done_events), default=None)
         recall = next((e["t"] for e in self._ev("RECALL", self.gcs_id)), None)
@@ -481,7 +513,10 @@ class MissionMonitor(Node):
         a["frames_forwarded"] = {u: self.status.get(u, {}).get("forwarded", 0) for u in self.uavs}
         a["frames_forwarded_total"] = sum(a["frames_forwarded"].values())
         a["route_changes"] = len(self._ev("ROUTE_CHANGED"))
-        a["route_down_events"] = len(self._ev("ROUTE_DOWN"))
+        downs = self._ev("ROUTE_DOWN")
+        a["route_down_events"] = len(downs)
+        a["route_down_events_airborne"] = sum(self._airborne_at(e["src"], e["t"]) for e in downs)
+        a["route_down_events_after_landing"] = len(downs) - a["route_down_events_airborne"]
         hops = [e.get("hops") for e in self._ev("POI_RECEIVED", self.gcs_id) if e.get("hops") is not None]
         a["report_hops"] = {"max": max(hops) if hops else None,
                             "multi_hop_reports": sum(1 for h in hops if h >= 1), "count": len(hops),
@@ -528,18 +563,42 @@ class MissionMonitor(Node):
                 "samples": len(self.uav_link_d)}
         c["impairments_at_end"] = (self.radio_stats.get("impairments") or {})
         c["backend"] = (self.radio_stats.get("backend") or {}).get("backend")
+        # Reported separately: one radio hop, the addressed-hop delivery ratio (the scored
+        # denominator, unchanged), and end-to-end delivery of GCS task messages.
+        rows = self._packet_rows()
+        c["per_hop_latency_ms"] = {"mean": lat.get("mean"), "p95": lat.get("p95")}
+        c["addressed_hop"] = hop_losses(rows)
+        c["task_delivery_e2e"] = task_delivery(rows)
         return c
+
+    def _packet_rows(self) -> list[dict]:
+        path = os.path.join(self.run_dir, "packets.csv")
+        if not os.path.isfile(path):
+            return []
+        with open(path, newline="", encoding="utf-8") as fh:
+            return list(csv.DictReader(fh))
 
     def _autonomy_metrics(self) -> dict:
         a: dict = {}
         realloc = self._ev("REALLOCATED", self.gcs_id)
         a["reallocations"] = len(realloc)
         a["pois_moved"] = {k: v for e in realloc for k, v in (e.get("moved") or {}).items()}
-        a["lost_declarations"] = [e.get("uav") for e in self._ev("UAV_DECLARED_LOST", self.gcs_id)]
+        declared = self._ev("UAV_DECLARED_LOST", self.gcs_id)
+        a["lost_declarations"] = [e.get("uav") for e in declared]
         rec = [e.get("recovery_s") for e in self._ev("RECOVERED", self.gcs_id) if e.get("recovery_s") is not None]
         a["recovery_time_s"] = rec
-        det = [e.get("detection_s") for e in self._ev("UAV_DECLARED_LOST", self.gcs_id) if e.get("detection_s") is not None]
-        a["failure_detection_s"] = det
+        split = loss_split(declared, self._airborne_at)
+        # Failure detection counts in-flight losses only; an aircraft that went quiet after
+        # landing is a route loss on the ground, reported on its own.
+        a["failure_detection_s"] = [e.get("detection_s") for e in split["in_flight"] if e.get("detection_s") is not None]
+        a["post_landing_route_loss"] = [{"uav": e.get("uav"), "t": e["t"], "silent_s": e.get("detection_s")}
+                                        for e in split["after_landing"]]
+        productive = sorted(e["t"] for e in self.events if e.get("src") == self.gcs_id
+                            and e.get("type") in ("SURVEYOR_DISPATCHED", "POI_COMPLETED"))
+        a["recovery_to_productive_work_s"] = [
+            {"uav": e.get("uav"), "detected_t": e["t"],
+             "resumed_s": next((round(p - e["t"], 1) for p in productive if p >= e["t"]), None)}
+            for e in split["in_flight"]]
         a["preemptions"] = len(self._ev("PREEMPTED"))
         a["reports_retried"] = len([e for e in self._ev("POI_RECEIVED", self.gcs_id) if e.get("attempts", 1) > 1])
         return a
@@ -667,6 +726,12 @@ class MissionMonitor(Node):
             rows.append(row)
         return rows
 
+    def _airborne_at(self, uav: str, t: float) -> bool:
+        """Was uav flying (truth) at sim time t?"""
+        track = self.track.get(uav) or []
+        best = min(track, key=lambda p: abs(p[0] - t), default=None)
+        return bool(best and abs(best[0] - t) < 2.0 and best[3] >= 1.0)
+
     def _link_at(self, uav: str, t: float) -> bool:
         """Did uav have a GCS link (radio_net ground truth) at sim time t?"""
         track = self.track.get(uav) or []
@@ -690,13 +755,28 @@ class MissionMonitor(Node):
 
         expected_failed = self._expected_failures()
         survivors = [u for u in self.uavs if u not in expected_failed]
+        landing = (m.get("landing") or {}).get("per_uav", {})
+        tol = float(p.get("pad_error_m", 3.0))
         if p.get("all_landed", True):
-            bad = [u for u in self.uavs if u not in expected_failed and m["uavs"][u]["final_state"] != "LANDED"]
-            check("every UAV landed on its pad", not bad, "all" if not bad else f"not landed: {bad}")
+            # Four separate questions: grounded at the end, on the pad (truth), every landing
+            # within tolerance, and no aircraft that ran its pack flat.
+            not_grounded = [u for u in survivors if not landing.get(u, {}).get("grounded")]
+            check("all aircraft grounded at the end", not not_grounded,
+                  "all" if not not_grounded else f"not grounded: {not_grounded}")
+            off_pad = [u for u in survivors if landing.get(u, {}).get("flown", True)
+                       and (landing.get(u, {}).get("final_error_m") is None or landing[u]["final_error_m"] > tol)]
+            check(f"every UAV landed on its pad (truth, <= {tol:g} m)", not off_pad,
+                  "all" if not off_pad else "off pad: " + ", ".join(
+                      f"{u} {landing.get(u, {}).get('final_error_m')} m" for u in off_pad))
         if "pad_error_m" in p:
-            errs = [m["uavs"][u]["pad_error_m"] for u in survivors if m["uavs"][u]["pad_error_m"] is not None]
-            check(f"landing error <= {p['pad_error_m']} m", errs and max(errs) <= p["pad_error_m"],
-                  f"max {max(errs):.2f} m" if errs else "none")
+            errs = [r["truth_error_m"] for u in survivors for r in landing.get(u, {}).get("landings", [])
+                    if r["truth_error_m"] is not None]
+            check(f"home-pad accuracy <= {p['pad_error_m']} m (truth, every landing)",
+                  bool(errs) and max(errs) <= p["pad_error_m"],
+                  f"max {max(errs):.2f} m over {len(errs)} landings" if errs else "none")
+        if p.get("endurance_respected") or p.get("no_battery_depletion"):
+            depleted = m.get("battery_depleted", [])
+            check("no battery depletion", not depleted, "none" if not depleted else f"depleted: {depleted}")
         if "max_speed_mps" in p:
             v = max(m["uavs"][u]["max_speed_mps"] for u in self.uavs)
             check(f"speed <= {p['max_speed_mps']} m/s (truth)", v <= p["max_speed_mps"], f"{v:.2f} m/s")
@@ -832,9 +912,12 @@ class MissionMonitor(Node):
                   "none" if not bad else ", ".join(f"{c['poi']}:{'+'.join(c['uavs'])}@{c['t']}" for c in bad))
         limit = p.get("connected_report_latency_s", p.get("live_report_latency_s"))
         if limit is not None and self.sc["mission"].get("detection_at_gcs"):
-            lat = [v["report_latency_s"] for v in pois.values() if v["report_latency_s"] is not None]
-            check(f"camera capture to GCS detection <= {limit} s",
-                  len(lat) == len(pois) and bool(lat) and max(lat) <= limit, max(lat, default=None))
+            # Latency of the reports that arrived, with the count; missing reports are scored
+            # by "every PoI report reached the GCS", not as a latency failure.
+            s = latency_summary(pois, limit)
+            check(f"camera capture to GCS detection <= {limit} s", s["pass"],
+                  f"max {s['max_s']} s over {s['samples']} of {s['expected']} expected reports"
+                  if s["samples"] else f"no reports (0 of {s['expected']} expected)")
         elif limit is not None:
             lat = [v["report_latency_s"] for v in pois.values()
                    if v["detected_t"] is not None and v["report_latency_s"] is not None

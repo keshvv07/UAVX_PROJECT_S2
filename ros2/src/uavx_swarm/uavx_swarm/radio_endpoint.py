@@ -66,7 +66,9 @@ class RadioEndpoint:
         # so a reply to X goes back through N. Without this, an ACK for a report that came
         # four hops in would be routed towards the GCS - the wrong way - and the sender
         # would retransmit until it flew home. Standard, cheap, and it expires on its own.
-        self.reverse: dict[str, tuple[str, float]] = {}
+        # The last few distinct neighbours per source are kept (newest first), so a reply can
+        # avoid a neighbour that has just drifted to the edge of radio range.
+        self.reverse: dict[str, list[tuple[str, float]]] = {}
         self.reverse_ttl_s = 20.0
         self.stats = {"tx": 0, "rx": 0, "retx": 0, "dup": 0, "acked": 0,
                       "forwarded": 0, "undeliverable": 0, "ttl_dropped": 0}
@@ -156,17 +158,22 @@ class RadioEndpoint:
         return now_s(self.node) - min(e["first_t"] for e in self.outbox.values())
 
     # ------------------------------------------------------------- receiving
+    def reverse_hops(self, node_id: str, t: float) -> list[str]:
+        """Neighbours frames from `node_id` recently came through, newest first."""
+        return [hop for hop, seen in self.reverse.get(node_id, ()) if t - seen <= self.reverse_ttl_s]
+
     def reverse_hop(self, node_id: str, t: float) -> str:
         """The neighbour a frame from `node_id` last came through, while that is still fresh."""
-        hop, seen = self.reverse.get(node_id, ("", -1e9))
-        return hop if t - seen <= self.reverse_ttl_s else ""
+        hops = self.reverse_hops(node_id, t)
+        return hops[0] if hops else ""
 
     def _learn_reverse(self, pkt: RadioPacket) -> None:
         if pkt.src == self.id:
             return
         came_from = (list(pkt.route) or [pkt.src])[-1]
         if came_from and came_from != self.id:
-            self.reverse[pkt.src] = (came_from, now_s(self.node))
+            entries = [(hop, seen) for hop, seen in self.reverse.get(pkt.src, ()) if hop != came_from]
+            self.reverse[pkt.src] = [(came_from, now_s(self.node))] + entries[:2]
 
     def _on_rx(self, pkt: RadioPacket) -> None:
         if not self.enabled:

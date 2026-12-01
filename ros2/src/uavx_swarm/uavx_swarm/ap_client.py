@@ -5,10 +5,12 @@ interface a Raspberry Pi / Jetson would use over a serial link on the real aircr
 All calls are non-blocking: service calls return a Future that the caller polls from
 its own timer, so one node can drive a state machine without spinning inside callbacks.
 
-World position: ArduPilot's EKF pose (/pose/filtered) is relative to its EKF origin,
-which each vehicle sets at its own pad. While the vehicle is disarmed on the ground we
-learn the offset between that frame and the shared world frame from the autopilot's GPS
-(/navsat -> latitude/longitude -> ENU about CMAC), then freeze it on arming.
+World position: AP_DDS publishes /pose/filtered relative to HOME, and ArduCopter moves
+HOME to the current location every time it arms. The offset between that frame and the
+shared world frame is learned from the autopilot's GPS (/navsat -> latitude/longitude ->
+ENU about the map origin) by `WorldFrame`, which keeps learning while the aircraft is slow
+and re-anchors after a home or EKF reset. Freezing the offset at arming left UAV6 14 m off
+in the seed-42 practice run after it had slid on its pad before take-off.
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ from std_srvs.srv import Trigger
 
 from .common import (COMMAND_QOS, SENSOR_QOS, enu_to_latlon, latlon_to_enu,
                      yaw_from_quaternion)
+from .world_frame import WorldFrame
 
 COPTER_MODES = {"STABILIZE": 0, "ALT_HOLD": 2, "AUTO": 3, "GUIDED": 4, "LOITER": 5,
                 "RTL": 6, "CIRCLE": 7, "LAND": 9, "BRAKE": 17, "SMART_RTL": 21}
@@ -45,8 +48,8 @@ class ArduPilotClient:
         self.last_status_s = -1.0
         self.last_pose_s = -1.0
         self.last_navsat_s = -1.0
-        self._offset: Optional[list[float]] = None   # world ENU - EKF local (east, north)
-        self._offset_frozen = False
+        self.frame = WorldFrame()          # world ENU - home-relative local (east, north)
+        self.frame_resets_seen = 0
 
         node.create_subscription(Status, f"{self.ns}/status", self._on_status, SENSOR_QOS, callback_group=cbg)
         node.create_subscription(PoseStamped, f"{self.ns}/pose/filtered", self._on_pose, SENSOR_QOS, callback_group=cbg)
@@ -70,8 +73,6 @@ class ArduPilotClient:
     def _on_status(self, msg: Status) -> None:
         self.status = msg
         self.last_status_s = self._now()
-        if msg.armed:
-            self._offset_frozen = self._offset is not None
 
     def _on_pose(self, msg: PoseStamped) -> None:
         self.pose = msg
@@ -86,14 +87,17 @@ class ArduPilotClient:
     def _on_navsat(self, msg: NavSatFix) -> None:
         self.navsat = msg
         self.last_navsat_s = self._now()
-        if self._offset_frozen or self.pose is None or msg.status.status < 0:
+        if self.pose is None or msg.status.status < 0:
             return
         gps_e, gps_n = latlon_to_enu(msg.latitude, msg.longitude)
-        sample = [gps_e - self.pose.pose.position.x, gps_n - self.pose.pose.position.y]
-        if self._offset is None:
-            self._offset = sample
-        else:   # average out GPS noise while sitting on the pad
-            self._offset = [0.9 * o + 0.1 * s for o, s in zip(self._offset, sample)]
+        p = self.pose.pose.position
+        self.frame.observe(self.last_navsat_s, (gps_e, gps_n), (p.x, p.y), self.ground_speed)
+
+    def new_frame_resets(self) -> list[dict]:
+        """Re-anchors since the last call (the companion logs them as events)."""
+        fresh = self.frame.resets[self.frame_resets_seen:]
+        self.frame_resets_seen = len(self.frame.resets)
+        return fresh
 
     # ------------------------------------------------------------ state
     @property
@@ -118,13 +122,13 @@ class ArduPilotClient:
 
     @property
     def has_position(self) -> bool:
-        return self.pose is not None and self._offset is not None
+        return self.pose is not None and self.frame.offset is not None
 
     @property
     def position(self) -> tuple[float, float, float]:
-        """World ENU position (m) from the EKF, height above the pad as z."""
+        """World ENU position (m) from the EKF, height above home (the pad) as z."""
         p = self.pose.pose.position
-        return (p.x + self._offset[0], p.y + self._offset[1], p.z)
+        return self.frame.world((p.x, p.y, p.z))
 
     @property
     def gps_position(self) -> Optional[tuple[float, float]]:

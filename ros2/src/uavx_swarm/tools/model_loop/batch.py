@@ -1,0 +1,125 @@
+"""Run a scenario matrix through the model-in-the-loop harness and tabulate the results.
+
+    python3 tools/model_loop/batch.py --out /tmp/mil --only S0-spare,S1-uav-failure --seeds 42,7,23
+
+Scenario IDs (console disturbances are injected at mission time, like control_panel.py):
+  B0-organizer    five UAVs, no spare (the organisers' Level 5 fleet)
+  S0-spare        five UAVs plus the UAV6 reserve (the practice configuration)
+  S1-uav-failure  S0 + motor failure of uav3 at mission t=400 s
+  S2-comm-outage  S0 + 30 s radio outage on uav4 at mission t=300 s
+  S3-packet-loss  S0 + 30 % packet loss on every link for 120 s at mission t=200 s
+  S4-emergency    S0 + emergency PoI (priority 5) at (-150, 60) at mission t=500 s
+  S5-combined     S0 + all four
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+FAIL = {"mission_t": 400.0, "type": "uav_failure", "target": "uav3"}
+OUTAGE = {"mission_t": 300.0, "type": "comm_outage", "target": "uav4", "duration_s": 30.0}
+LOSS = {"mission_t": 200.0, "type": "packet_loss", "target": "*", "loss": 0.3, "duration_s": 120.0}
+EMERGENCY = {"mission_t": 500.0, "type": "new_poi", "pos_m": [-150.0, 60.0], "priority": 5}
+SCENARIOS = {
+    "B0-organizer": {"spare": False, "disturb": []},
+    "S0-spare": {"spare": True, "disturb": []},
+    "S1-uav-failure": {"spare": True, "disturb": [FAIL]},
+    "S2-comm-outage": {"spare": True, "disturb": [OUTAGE]},
+    "S3-packet-loss": {"spare": True, "disturb": [LOSS]},
+    "S4-emergency": {"spare": True, "disturb": [EMERGENCY]},
+    "S5-combined": {"spare": True, "disturb": [LOSS, OUTAGE, FAIL, EMERGENCY]},
+}
+
+
+def metrics(run_dir: str) -> dict:
+    with open(os.path.join(run_dir, "summary.json"), encoding="utf-8") as fh:
+        s = json.load(fh)
+    m = s["metrics"]
+    comm = m.get("communication", {})
+    auto = m.get("autonomy", {})
+    land = (m.get("landing") or {}).get("per_uav", {})
+    errs = [r["truth_error_m"] for v in land.values() for r in v["landings"] if r["truth_error_m"] is not None]
+    dist = m.get("disturbances") or []
+    return {
+        "pass": s["pass"], "failed_checks": [c["check"] for c in s["criteria"] if not c["pass"]],
+        "completion_rate": m.get("mission_completion_rate"),
+        "priority_score": m.get("priority_weighted_score"),
+        "priority_points": f"{m.get('priority_points_earned')}/{m.get('priority_points_available')}",
+        "completion_time_s": m.get("mission_completion_time_s"),
+        "addressed_hop_pdr": (comm.get("addressed_hop") or {}).get("pdr"),
+        "clean_unicast_pdr": comm.get("clean_unicast_pdr"),
+        "per_hop_latency_ms": (comm.get("per_hop_latency_ms") or {}).get("mean"),
+        "task_e2e_delivery": (comm.get("task_delivery_e2e") or {}).get("delivery_ratio"),
+        "task_e2e_latency_max_s": (comm.get("task_delivery_e2e") or {}).get("latency_max_s"),
+        "report_latency_max_s": (comm.get("poi_report_latency_s") or {}).get("max"),
+        "connectivity_availability": comm.get("connectivity_availability"),
+        "downtime_s_total": round(sum((comm.get("communication_downtime_s") or {}).values()), 1),
+        "relay_reallocations": len([e for e in (m.get("relay") or {}).get("allocation_history", [])
+                                    if e.get("type") == "RELAY_REALLOCATED"]),
+        "failure_detection_s": auto.get("failure_detection_s"),
+        "recovery_to_work_s": [r.get("resumed_s") for r in auto.get("recovery_to_productive_work_s", [])],
+        "collisions": m.get("collisions"), "min_separation_m": m.get("min_separation_m"),
+        "geofence_violations": m.get("geofence_violations"),
+        "battery_depleted": m.get("battery_depleted"),
+        "max_pad_error_m": max(errs) if errs else None, "landings": len(errs),
+        "min_landing_battery_pct": min((r["battery_pct"] for v in land.values() for r in v["landings"]
+                                        if r["battery_pct"] is not None), default=None),
+        "endurance_margin_min_s": min((u.get("endurance_margin_s") for u in m["uavs"].values()
+                                       if u.get("endurance_margin_s") is not None), default=None),
+        "disturbances": [{k: d.get(k) for k in ("type", "target", "mission_t", "handled", "detection_s",
+                                                  "recovery_s", "route_recovery_s", "pdr_during", "pdr_before",
+                                                  "assign_s", "completed_s", "pois_completed_after")}
+                         for d in dist],
+    }
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--only", default=",".join(SCENARIOS))
+    ap.add_argument("--seeds", default="42")
+    ap.add_argument("--package", default=os.path.dirname(os.path.dirname(HERE)))
+    args = ap.parse_args(argv)
+    os.makedirs(args.out, exist_ok=True)
+    table = os.path.join(args.out, "results.jsonl")
+    for sid in args.only.split(","):
+        spec = SCENARIOS[sid]
+        for seed in [int(s) for s in args.seeds.split(",")]:
+            run_dir = os.path.join(args.out, f"{sid}_s{seed}")
+            if os.path.isfile(os.path.join(run_dir, "summary.json")):
+                continue
+            cmd = [sys.executable, os.path.join(HERE, "run.py"), "--package", args.package, "--seed", str(seed),
+                   "--creep", "seed42", "--out", run_dir, "--label", sid, "--disturb", json.dumps(spec["disturb"])]
+            if spec["spare"]:
+                cmd.append("--spare")
+            t0 = time.time()
+            with open(run_dir + ".log", "w", encoding="utf-8") as log:
+                code = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+            row = {"scenario": sid, "seed": seed, "exit": code, "wall_s": round(time.time() - t0, 1),
+                   "fleet": 6 if spec["spare"] else 5, "disturb": spec["disturb"], "log": run_dir}
+            if code == 0:
+                row.update(metrics(run_dir))
+            with open(table, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+            print(json.dumps({k: row.get(k) for k in ("scenario", "seed", "exit", "pass", "completion_rate",
+                                                      "priority_points", "battery_depleted", "failed_checks")}),
+                  flush=True)
+    return 0
+
+
+def aggregate(rows: list[dict], key: str):
+    vals = [r[key] for r in rows if isinstance(r.get(key), (int, float))]
+    if not vals:
+        return None
+    return (round(statistics.mean(vals), 4), round(statistics.stdev(vals), 4) if len(vals) > 1 else 0.0, len(vals))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
