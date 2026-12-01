@@ -30,9 +30,13 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 from uavx_swarm.common import load_scenario, origin, resolve_scenario
-from uavx_swarm.practice_world import round_landing_feet, simplify_tree_visuals
+from uavx_swarm.practice_world import (lighten_scenery, round_landing_feet, simplify_tree_visuals,
+                                       tune_vehicle_sensors)
+from uavx_swarm.radio_model import r_comm_override
 from uavx_swarm.sitl_storage import prepare_namespaces
 from uavx_swarm.world_map import WorldMap
+
+PRACTICE_SCENARIOS = ("level5", "gc1")
 
 PER_UAV = {"bench_check", "companion", "poi_detector"}
 SINGLETONS = ["radio_net", "gcs", "scenario_manager", "control_panel", "pov_viewer", "mission_monitor"]
@@ -48,7 +52,7 @@ def _prepare_run_dir(run_dir: str, scenario: dict) -> str:
     return run_dir
 
 
-def _vehicle_sdf(uav: dict, run_dir: str, base_model: str) -> str:
+def _vehicle_sdf(uav: dict, run_dir: str, base_model: str, sensors: dict | None = None) -> str:
     src = os.path.join(get_package_share_directory("uavx_gazebo"), "models", "uavx_quad", "model.sdf")
     with open(src, encoding="utf-8") as fh:
         sdf = fh.read()
@@ -57,6 +61,7 @@ def _vehicle_sdf(uav: dict, run_dir: str, base_model: str) -> str:
     sdf = sdf.replace("package://ardupilot_gazebo/models/iris_with_standoffs", base_model, 1)
     rgba = " ".join(f"{c:.3f}" for c in list(uav["color"])[:3]) + " 1"
     sdf = sdf.replace("0.1 0.6 1.0 1", rgba)
+    sdf = tune_vehicle_sensors(sdf, sensors)          # scenario `sensors:` block
     if not uav.get("camera", True):
         sdf = re.sub(r'<sensor name="survey_camera".*?</sensor>', "", sdf, flags=re.S)
     if not uav.get("rangefinder", True):
@@ -118,21 +123,28 @@ def _launch(context):
     if spare and not practice:
         raise ValueError("The reserve aircraft requires realtime_practice")
     if practice:
-        if scenario_arg != "level5":
-            raise ValueError("Real-time practice requires scenario:=level5")
+        if scenario_arg not in PRACTICE_SCENARIOS:
+            raise ValueError(f"Real-time practice requires scenario:= one of {PRACTICE_SCENARIOS}")
         scenario["physics_step_s"] = 0.004
         scenario["ap_params"]["SCHED_LOOP_RATE"] = 125
-        # Practice keeps the scenario's pad charge (level5.yaml: 90 s on the launch pad).
+        # Practice keeps the scenario's pad charge (90 s on the launch pad).
         if spare:
+            if scenario_arg != "level5":
+                raise ValueError("The reserve aircraft is a Level 5 practice option")
             scenario["name"] = "forest_5_uavs_with_reserve"
             scenario["uavs"].append({
                 "id": "uav6", "sysid": 6, "instance": 5, "pad_m": [-380.0, 32.0],
                 "cruise_alt_m": 50.0, "color": [0.45, 0.65, 0.95], "reserve": True,
             })
-        scenario_path = os.path.join(run_dir, "practice.yaml")
+        base_model = round_landing_feet(base_model, run_dir)
+    r_comm = r_comm_override()
+    if r_comm is not None:
+        # Every node reads R_COMM from the environment too; this records it with the run.
+        scenario["radio"] = dict(scenario.get("radio") or {}, max_range_m=r_comm)
+    if practice or r_comm is not None:
+        scenario_path = os.path.join(run_dir, "practice.yaml" if practice else "scenario.yaml")
         with open(scenario_path, "w", encoding="utf-8") as fh:
             yaml.safe_dump(scenario, fh, sort_keys=False)
-        base_model = round_landing_feet(base_model, run_dir)
     gui = LaunchConfiguration("gui").perform(context).lower() in ("1", "true", "yes")
     headless = LaunchConfiguration("headless_rendering").perform(context).lower() in ("1", "true", "yes")
     pov = LaunchConfiguration("pov").perform(context).lower() in ("1", "true", "yes")
@@ -148,12 +160,24 @@ def _launch(context):
                        run_dir, scenario["uavs"])
 
     world_path = _world_file(scenario, run_dir)
-    if practice:
+    scenery = scenario.get("scenery") or {}
+    light = {}
+    if scenery and scenario.get("map"):
+        # Thin, flatten and merge the forest scenery to the same forest every node plans with.
+        forest = WorldMap.for_scenario(scenario)
+        light = lighten_scenery(world_path, keep_trees=forest.canopy.trees if scenery.get("max_trees") else None,
+                                single_grass_tile=bool(scenery.get("single_grass_tile", True)),
+                                merge_posts=bool(scenery.get("merge_posts", True)))
+    if practice or scenery.get("simple_trees"):
         simplify_tree_visuals(world_path)
     actions = [
         LogInfo(msg=f"UAV-X level {scenario['level']} '{scenario['name']}' -> run dir {run_dir}"),
         SetEnvironmentVariable("UAVX_RUN_DIR", run_dir),
     ]
+    if light:
+        actions.append(LogInfo(msg=f"light scenery: {light}"))
+    if r_comm is not None:
+        actions.append(LogInfo(msg=f"R_COMM = {r_comm:g} m (environment override)"))
 
     gz_args = f"-s -r -v2 {world_path}" + (" --headless-rendering" if headless else "")
     actions.append(IncludeLaunchDescription(
@@ -198,7 +222,7 @@ def _launch(context):
                 "namespace": uav["id"],
                 "robot_name": uav["id"],
                 "world_name": scenario["world"],
-                "sdf_file": _vehicle_sdf(uav, run_dir, base_model),
+                "sdf_file": _vehicle_sdf(uav, run_dir, base_model, scenario.get("sensors")),
                 "bridge_config_file": bridge_cfg,
                 "defaults": defaults,
                 "home": sitl_home,

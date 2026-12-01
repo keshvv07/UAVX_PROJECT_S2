@@ -1,4 +1,10 @@
-"""Rendering and ground-contact geometry for the Level 5 real-time practice run."""
+"""Rendering and ground-contact geometry for the real-time practice runs (Level 5, GC1).
+
+simplify_tree_visuals  every tree as three merged low-poly meshes instead of 1452 DAE meshes
+lighten_scenery        a thinned forest, one grass tile, the boundary posts as one mesh
+tune_vehicle_sensors   camera rate / far clip and the rangefinder for every aircraft
+round_landing_feet     rounded leg tips for ground contact at the 4 ms practice step
+"""
 import copy
 import math
 from pathlib import Path
@@ -68,6 +74,116 @@ def simplify_tree_visuals(world_path):
         for channel in ("ambient", "diffuse"):
             ET.SubElement(material, channel).text = colors[kind]
     doc.write(path, encoding="utf-8", xml_declaration=True)
+
+
+def _tree_base(name: str) -> str:
+    """'Oak_Tree_12_branch' / 'Oak_Tree_12_collision' -> 'Oak_Tree_12'."""
+    return name.rsplit("_", 1)[0]
+
+
+def lighten_scenery(world_path, keep_trees=None, single_grass_tile=True, merge_posts=True) -> dict:
+    """Cut the forest scenery down to what 14 cameras on one GPU can render every frame.
+
+    * keep_trees: (x, y) of the trees to keep - the set WorldMap.for_scenario thinned the
+      canopy to - so Gazebo, the planner, the radio model and the referee share one forest
+    * single_grass_tile: the 1156 30 m grass tiles become ONE textured tile over the same area
+    * merge_posts: the 101 boundary posts become one mesh (their collisions stay)
+    Returns counts of what is left, for the launch log.
+    """
+    path = Path(world_path)
+    doc = ET.parse(path)
+    link = doc.find("./world/model[@name='forest_scenery']/link")
+    if link is None:
+        raise ValueError("Light scenery needs the forest scenery (forest_scenery model)")
+    prefixes = ("Oak_Tree_", "Pine_Tree_")
+    stats = {}
+
+    if keep_trees is not None:
+        keep = {(round(float(x), 2), round(float(y), 2)) for x, y, *_ in keep_trees}
+        drop = set()
+        for collision in list(link.findall("collision")):
+            name = collision.get("name", "")
+            if not name.startswith(prefixes):
+                continue
+            x, y = map(float, collision.findtext("pose").split()[:2])
+            if (round(x, 2), round(y, 2)) not in keep:
+                drop.add(_tree_base(name))
+                link.remove(collision)
+        for visual in list(link.findall("visual")):
+            if visual.get("name", "").startswith(prefixes) and _tree_base(visual.get("name")) in drop:
+                link.remove(visual)
+        stats["trees"] = sum(1 for c in link.findall("collision") if c.get("name", "").startswith(prefixes))
+
+    if single_grass_tile:
+        tiles = [v for v in link.findall("visual") if v.get("name", "").startswith("grass_")]
+        if tiles:
+            bounds = []
+            for tile in tiles:
+                x, y, z = map(float, tile.findtext("pose").split()[:3])
+                w, h, d = map(float, tile.findtext("geometry/box/size").split()[:3])
+                bounds.append((x - w / 2, x + w / 2, y - h / 2, y + h / 2, z, d))
+            x0, x1 = min(b[0] for b in bounds), max(b[1] for b in bounds)
+            y0, y1 = min(b[2] for b in bounds), max(b[3] for b in bounds)
+            z, depth = bounds[0][4], bounds[0][5]
+            material = copy.deepcopy(tiles[0].find("material"))
+            for tile in tiles:
+                link.remove(tile)
+            field = ET.Element("visual", name="grass_field")
+            ET.SubElement(field, "pose").text = f"{(x0 + x1) / 2:.3f} {(y0 + y1) / 2:.3f} {z} 0 0 0"
+            ET.SubElement(field, "cast_shadows").text = "false"
+            box = ET.SubElement(ET.SubElement(field, "geometry"), "box")
+            ET.SubElement(box, "size").text = f"{x1 - x0:.3f} {y1 - y0:.3f} {depth}"
+            if material is not None:
+                field.append(material)
+            link.insert(0, field)
+        stats["grass_visuals"] = sum(1 for v in link.findall("visual") if v.get("name", "").startswith("grass_"))
+
+    if merge_posts:
+        posts = [v for v in link.findall("visual") if v.get("name", "").startswith("boundary_")]
+        if posts:
+            lines = []
+            for post in posts:
+                x, y, z = map(float, post.findtext("pose").split()[:3])
+                cyl = post.find("geometry/cylinder")
+                if cyl is None:
+                    continue
+                r, length = float(cyl.findtext("radius")), float(cyl.findtext("length"))
+                _add_rings(lines, x, y, [(r, z - length / 2), (r, z + length / 2)])
+                link.remove(post)
+            mesh_path = path.with_name("scenery_posts.obj")
+            mesh_path.write_text("\n".join(lines) + "\n", encoding="ascii")
+            visual = ET.SubElement(link, "visual", name="boundary_posts")
+            ET.SubElement(visual, "cast_shadows").text = "false"
+            geom = ET.SubElement(ET.SubElement(visual, "geometry"), "mesh")
+            ET.SubElement(geom, "uri").text = str(mesh_path.resolve())
+            material = ET.SubElement(visual, "material")
+            for channel in ("ambient", "diffuse"):
+                ET.SubElement(material, channel).text = "0.78 0.74 0.62 1"
+        stats["post_visuals"] = sum(1 for v in link.findall("visual") if v.get("name", "").startswith("boundary_"))
+
+    stats["visuals"] = len(link.findall("visual"))
+    stats["collisions"] = len(link.findall("collision"))
+    doc.write(path, encoding="utf-8", xml_declaration=True)
+    return stats
+
+
+def tune_vehicle_sensors(sdf: str, sensors: dict | None) -> str:
+    """Scenario-wide sensor settings for every aircraft: camera rate and far clip, and the
+    downward rangefinder (a gpu_lidar - one more render pass per aircraft) on or off."""
+    import re
+    sensors = sensors or {}
+    camera = re.search(r'<sensor name="survey_camera".*?</sensor>', sdf, flags=re.S)
+    if camera:
+        block = camera.group(0)
+        if sensors.get("camera_rate_hz"):
+            block = re.sub(r"<update_rate>[^<]*</update_rate>",
+                           f"<update_rate>{float(sensors['camera_rate_hz']):g}</update_rate>", block, count=1)
+        if sensors.get("camera_far_m"):
+            block = re.sub(r"<far>[^<]*</far>", f"<far>{float(sensors['camera_far_m']):g}</far>", block, count=1)
+        sdf = sdf[:camera.start()] + block + sdf[camera.end():]
+    if sensors.get("rangefinder") is False:
+        sdf = re.sub(r'<sensor name="rangefinder".*?</sensor>', "", sdf, flags=re.S)
+    return sdf
 
 
 def round_landing_feet(source_dir, run_dir):

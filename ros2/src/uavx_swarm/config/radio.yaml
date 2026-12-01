@@ -1,10 +1,18 @@
 # Mesh-radio parameters for radio_net. These mirror config/parameters.yaml
 # `communication:` of the Python simulator one for one - change both together.
 # Link-budget model is unchanged. Viable links deliver all frames until console impairment.
+#
+# R_COMM (organisers, 30 Nov 2026): the inter-UAV and UAV-GCS communication range is a
+# parameter the evaluators change to test robustness. It is `max_range_m` below and is
+# the only radio distance in the stack: planning margins are fractions of it and the
+# link budget is scaled so a healthy link keeps 85 % PDR at R_COMM. Change it here, in a
+# scenario's `radio:` block, or for one run with `run_level.sh <level> --r-comm 60`
+# (environment variable R_COMM, which every node reads).
 tx_power_dbm: 12.6
 uav_antenna_gain_dbi: 0.0
 gcs_antenna_gain_dbi: 0.0
-max_range_m: 100.0
+max_range_m: 100.0          # R_COMM
+reference_range_m: 100.0    # the range this link budget is calibrated for (85 % PDR there)
 path_loss_ref_db: 40.0
 path_loss_exponent: 2.6
 noise_floor_dbm: -90.0

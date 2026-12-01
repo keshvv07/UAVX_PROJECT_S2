@@ -4,7 +4,8 @@ from __future__ import annotations
 import math
 from functools import lru_cache
 
-from .radio_model import predict_pdr
+from .radio_model import PLANNING_LINK_FRACTION, predict_pdr
+from .world_map import APRON_OPS_SEPARATION_M, FENCE_SEGMENT_MARGIN_M
 
 Point = tuple[float, float, float]
 Span = tuple[Point, Point]
@@ -32,7 +33,8 @@ class MotionGate:
         self.relay = relay
         self.gcs = gcs
         self.separation_m = separation_m
-        self.max_link_m = relay.radio.max_range_m - 6.0
+        # 94 m at R_COMM 100 m; scales with R_COMM (radio_model.PLANNING_LINK_FRACTION).
+        self.max_link_m = relay.radio.max_range_m * PLANNING_LINK_FRACTION
         # Per-plan memoization lives on this instance and is cleared at each batch.
         self.link_safe = lru_cache(maxsize=4096)(self._link_safe)
         self.pair_safe = lru_cache(maxsize=4096)(self._pair_safe)
@@ -80,9 +82,22 @@ class MotionGate:
                     for x, y, s, t in zip(*a, *b))
         if math.hypot(*gap) >= limit + 2.0:
             return True
-        return all(math.dist(p, q) >= limit + 2.0
-                   for p in samples(a, 2.0) if p[2] >= 1.0
-                   for q in samples(b, 2.0) if q[2] >= 1.0)
+        world = self.relay.map
+        ops = world is not None and getattr(world, "apron_ops", False)
+        for p in samples(a, 2.0):
+            if p[2] < 1.0:
+                continue
+            for q in samples(b, 2.0):
+                if q[2] < 1.0:
+                    continue
+                d = math.dist(p, q)
+                if d >= limit + 2.0:
+                    continue
+                # Two pad operations on the organisers' 6 m pad grid (world_map APRON_OPS_*).
+                if ops and d >= APRON_OPS_SEPARATION_M and world.in_apron_ops(*p) and world.in_apron_ops(*q):
+                    continue
+                return False
+        return True
 
     def free(self, span: Span, clearance_m: float, departure_pad=None, landing_pad=None) -> bool:
         world = self.relay.map
@@ -91,6 +106,13 @@ class MotionGate:
         points = samples(span, 2.0)
         if not all(world.inside_fence(*p) for p in points):
             return False
+        if not world.fence_is_convex:
+            # Keep FENCE_SEGMENT_MARGIN_M from a non-convex fence (the apron corner), except
+            # within that distance of the leg's start, so an aircraft near an edge can leave it.
+            margin = FENCE_SEGMENT_MARGIN_M
+            if not all(world.inside_fence(*p, margin=margin) for p in points
+                       if math.dist(p[:2], span[0][:2]) > margin):
+                return False
         if all(world.free_at(*p, clearance_m) for p in points):
             return True
         start, end = span

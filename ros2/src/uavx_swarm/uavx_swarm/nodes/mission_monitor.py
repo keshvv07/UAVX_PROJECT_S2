@@ -26,6 +26,7 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from ..common import EVENT_QOS, LATCHED_QOS, SENSOR_QOS, dist2, dist3, load_scenario, now_s
+from ..radio_model import load_radio_params
 from ..routing import reachable_nodes
 from ..forest_metrics import forest_scores, relay_history
 from ..referee_checks import (completion_time, depleted_aircraft, hop_losses, landing_summary,
@@ -71,6 +72,8 @@ class MissionMonitor(Node):
         self.owner_conflicts: list[dict] = []
         self.min_sep = math.inf
         self.min_sep_pair = None
+        self.min_sep_flight = math.inf
+        self.min_sep_flight_pair = None
         self.collisions = 0
         self.contact_pairs = set()
         self.previous_tick = None
@@ -83,6 +86,7 @@ class MissionMonitor(Node):
         self.done = False
         self.exit_code = None
         self.map = WorldMap.for_scenario(self.sc)
+        self.r_comm = load_radio_params(self.sc).max_range_m
         self.fence = ({"x": (self.map.geofence[0], self.map.geofence[1]),
                        "y": (self.map.geofence[2], self.map.geofence[3]),
                        "z_max": self.map.fence_alt_m} if self.map is not None else GEOFENCE)
@@ -245,9 +249,13 @@ class MissionMonitor(Node):
                 self.route_track[u].append((round(t, 1), u in reach and bool(st.get("connected"))))
             if airborne and self.area_cells and self.map.inside_area(x, y):
                 self.area_visited.add((int(x // self.cell_m), int(y // self.cell_m)))
-            outside = not (self.fence["x"][0] <= x <= self.fence["x"][1]
-                           and self.fence["y"][0] <= y <= self.fence["y"][1]
-                           and z <= self.fence["z_max"] + 2.0)
+            if self.map is not None:
+                # The map's fence may be several boxes (forest + corridor + GCS apron).
+                outside = not self.map.inside_fence(x, y, z - 2.0)
+            else:
+                outside = not (self.fence["x"][0] <= x <= self.fence["x"][1]
+                               and self.fence["y"][0] <= y <= self.fence["y"][1]
+                               and z <= self.fence["z_max"] + 2.0)
             if outside and u not in self.fence_flags:
                 self.fence_violations += 1
                 self.fence_flags.add(u)
@@ -301,6 +309,12 @@ class MissionMonitor(Node):
                 d = dist3(self.truth[a][:3], self.truth[b][:3])
                 if min(self.truth[a][2], self.truth[b][2]) >= 1.0 and d < self.min_sep:
                     self.min_sep, self.min_sep_pair = d, (a, b)
+                # In flight: everything except two pad operations on a tight pad grid
+                # (both inside the apron below the apron-operations ceiling, world_map).
+                if (min(self.truth[a][2], self.truth[b][2]) >= 1.0 and d < self.min_sep_flight
+                        and not (self.map is not None and self.map.in_apron_ops(*self.truth[a][:3])
+                                 and self.map.in_apron_ops(*self.truth[b][:3]))):
+                    self.min_sep_flight, self.min_sep_flight_pair = d, (a, b)
                 if d >= 1.5:
                     if self.forest_scoring:
                         self.contact_pairs.discard((a, b))
@@ -378,12 +392,17 @@ class MissionMonitor(Node):
                 battery_pct_per_min=round(used / (self.airborne_s[u] / 60.0), 2)
                 if used is not None and self.airborne_s[u] > 30 else None,
                 flight_time_s=st.get("flight_s"),
+                # the longest sortie (the companion restarts its count at every pad recharge)
                 endurance_margin_s=None if endurance is None or not flights
-                else round(endurance * 60.0 - (max(flights) if self.forest_scoring else flights[-1]), 1),
+                else round(endurance * 60.0 - max(flights), 1),
                 role=st.get("role"), recharges=st.get("recharges", 0),
                 frames_forwarded=st.get("forwarded", 0),
                 sweep=st.get("sweep"))
         m["min_separation_m"] = None if self.min_sep is math.inf else round(self.min_sep, 2)
+        m["min_separation_pair"] = list(self.min_sep_pair) if self.min_sep_pair else None
+        # Pad operations on the 6 m pad grid excluded (inside the apron below 40 m, both aircraft).
+        m["min_separation_in_flight_m"] = None if self.min_sep_flight is math.inf else round(self.min_sep_flight, 2)
+        m["apron_operations_rule"] = bool(self.map is not None and self.map.apron_ops)
         m["collisions"] = self.collisions
         m["geofence_violations"] = self.fence_violations
         if self.map is not None:
@@ -548,7 +567,9 @@ class MissionMonitor(Node):
         c["unicast_frames"] = counts
         c["unicast_pdr"] = counts["delivered"] / counts["tx"] if counts.get("tx") else None
         c["clean_unicast_pdr"] = counts["clean_delivered"] / counts["clean_tx"] if counts.get("clean_tx") else None
-        up = self.route_s if self.forest_scoring else self.connected_s
+        # Connectivity is a route to the GCS (multi-hop through relays), not a direct link:
+        # the direct-link share is reported beside it (direct_link_availability).
+        up = self.route_s if (self.forest_scoring or self.use_radio) else self.connected_s
         c["connectivity_availability"] = round(sum(up.values()) / air, 3) if air else None
         c["communication_downtime_s"] = {u: round(self.airborne_s[u] - up[u], 1) for u in self.uavs}
         c["link_lost_events"] = len(self._ev("LINK_LOST"))
@@ -559,7 +580,7 @@ class MissionMonitor(Node):
                 "max_while_up": round(max(self.uav_link_up_d), 1) if self.uav_link_up_d else None,
                 "mean_while_up": round(sum(self.uav_link_up_d) / len(self.uav_link_up_d), 1)
                 if self.uav_link_up_d else None,
-                "limit_m": float((self.sc.get("radio") or {}).get("max_range_m", 100.0)),
+                "limit_m": float(self.r_comm),
                 "samples": len(self.uav_link_d)}
         c["impairments_at_end"] = (self.radio_stats.get("impairments") or {})
         c["backend"] = (self.radio_stats.get("backend") or {}).get("backend")
@@ -787,9 +808,17 @@ class MissionMonitor(Node):
         if len(self.uavs) > 1:
             check("no collision", m["collisions"] == 0, m["collisions"])
             if "min_separation_m" in p:
-                v = m["min_separation_m"]
-                check(f"min separation >= {p['min_separation_m']} m", v is not None and self.min_sep >= p["min_separation_m"],
-                      f"{v} m")
+                if m.get("apron_operations_rule"):
+                    # The organisers' pads are 6 m apart: in-flight separation is scored, pad
+                    # operations (inside the apron below 40 m) are reported beside it.
+                    v = m["min_separation_in_flight_m"]
+                    check(f"min in-flight separation >= {p['min_separation_m']} m",
+                          v is not None and self.min_sep_flight >= p["min_separation_m"],
+                          f"{v} m in flight; {m['min_separation_m']} m including pad operations")
+                else:
+                    v = m["min_separation_m"]
+                    check(f"min separation >= {p['min_separation_m']} m",
+                          v is not None and self.min_sep >= p["min_separation_m"], f"{v} m")
         if "waypoints_reached" in p:
             n = sum(1 for e in self._ev("TASK_DONE") if e.get("kind") == "waypoint")
             check("waypoints reached", n >= p["waypoints_reached"], f"{n}/{p['waypoints_reached']}")
@@ -1084,8 +1113,9 @@ class MissionMonitor(Node):
             ax.fill([p[0] for p in fp], [p[1] for p in fp], color=o.color, alpha=0.8, ec="0.3", lw=0.5)
             ax.text(o.cx, o.cy, f"{o.id}\n{o.height:.0f} m", ha="center", va="center", fontsize=7)
         th = [2 * math.pi * k / 90 for k in range(91)]
-        ax.plot([gx + 100 * math.cos(a) for a in th], [gy + 100 * math.sin(a) for a in th], color="0.5", ls="--",
-                lw=0.8, label="100 m radio range (GCS)")
+        rc = float(self.r_comm)
+        ax.plot([gx + rc * math.cos(a) for a in th], [gy + rc * math.sin(a) for a in th], color="0.5", ls="--",
+                lw=0.8, label=f"R_COMM {rc:.0f} m (GCS)")
         ax.plot([gx], [gy], "k^", ms=9)
         ax.text(gx + 2, gy + 3, "GCS", fontsize=8)
         for u, track in self.track.items():

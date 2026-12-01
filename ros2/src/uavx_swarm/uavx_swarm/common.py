@@ -127,6 +127,8 @@ _SCENARIO_DEFAULTS: dict[str, Any] = {
     "radio": {},                    # overrides config/radio.yaml
     "radio_backend": "internal",    # radio_backend.py: "internal" | "ns3"
     "ap_params": {},                # extra ArduPilot parameters for this scenario
+    "scenery": {},                  # rendering load: max_trees, single_grass_tile, merge_posts
+    "sensors": {},                  # camera_rate_hz, camera_far_m, rangefinder (all aircraft)
     "panel_port": 8089,             # control_panel.py
     "pass": {},
 }

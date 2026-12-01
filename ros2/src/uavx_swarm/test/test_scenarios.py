@@ -142,7 +142,9 @@ def test_gc1_can_route_a_live_report_from_the_farthest_poi(gc1):
     inset = gc1["targets"]["inset_m"]
     corners = [(x, y) for x in (x0 + inset, x1 - inset) for y in (y0 + inset, y1 - inset)]
     poi = gc1["pois"][0]
-    assert tuple(poi["pos_m"]) == max(corners, key=lambda p: math.dist(gcs[:2], p))
+    # With the GCS on y = 0 the two eastern corners tie; T10 is one of the farthest.
+    farthest = max(math.dist(gcs[:2], p) for p in corners)
+    assert math.dist(gcs[:2], poi["pos_m"]) == pytest.approx(farthest)
     assert all(math.dist(poi["pos_m"], tree[:2]) > gc1["targets"]["min_tree_m"]
                for tree in m.canopy.trees)
     logic = gc1["gcs_logic"]

@@ -232,7 +232,7 @@ class FakeCamera:
     def publish(self):
         msg = Image(encoding="rgb8", width=8, height=8, step=24)
         msg.header.stamp = _stamp(BUS.t)
-        msg.data = bytes([20 * self.index]) * (8 * 24)
+        msg.data = bytes([self.index % 256]) * (8 * 24)     # the aircraft index, 1..N
         BUS.publish(f"/{self.ap.id}/camera/image", msg)
 
 

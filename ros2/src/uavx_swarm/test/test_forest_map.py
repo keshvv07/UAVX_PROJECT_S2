@@ -30,7 +30,7 @@ def test_search_area_is_1000_by_1000_on_the_origin(forest):
 
 def test_ground_station_has_100_m_of_open_ground(forest):
     """uavsim site.py: the apron's front edge is 100 m short of the tree line."""
-    assert forest.gcs_antenna_m == [-609.0, -26.0, 10.0]
+    assert forest.gcs_antenna_m == [-615.0, 0.0, 10.0]        # organisers: GCS at (-615, 0)
     assert len(forest.pads) == 24                             # 4 rows x 6 columns
     xs = sorted({p[0] for p in forest.pads})
     ys = sorted({p[1] for p in forest.pads})
@@ -94,9 +94,9 @@ def test_a_hundred_metre_link_is_the_hard_limit(forest):
 def test_distances_that_determine_relay_budget(forest):
     """The arithmetic the whole communication strategy rests on."""
     gcs = tuple(forest.gcs_antenna_m)
-    assert math.dist(gcs[:2], (-500.0, 0.0)) == pytest.approx(112.0, abs=1.0)
-    assert math.dist(gcs[:2], (0.0, 0.0)) == pytest.approx(610.0, abs=1.0)
-    assert math.dist(gcs[:2], (500.0, 500.0)) == pytest.approx(1227.0, abs=1.0)
+    assert math.dist(gcs[:2], (-500.0, 0.0)) == pytest.approx(115.0, abs=1.0)
+    assert math.dist(gcs[:2], (0.0, 0.0)) == pytest.approx(615.0, abs=1.0)
+    assert math.dist(gcs[:2], (500.0, 500.0)) == pytest.approx(1222.0, abs=1.0)
 
 
 def test_world_generation_writes_every_tree(forest, tmp_path):
