@@ -266,32 +266,51 @@ def test_isolated_aircraft_does_not_block_reassignment_or_relaunch(recovering):
     assert planner.commands[isolated.id] == last_leg
 
 
-def test_home_emergency_landing_recharges_after_25_seconds(monkeypatch):
+def _landing_node(companion, pos, gps=None, pad_s=90):
     from unittest.mock import Mock
+    rc = {"enabled": True, "max_cycles": 2, "pad_s": pad_s, "to_pct": 100}
+    sc = {"mission": {"detection_at_gcs": True}}
+    ap = SimpleNamespace(armed=False) if gps is None else SimpleNamespace(armed=False, gps_position=gps)
+    node = SimpleNamespace(mode="gcs", cfg={"recharge": rc}, sc=sc, ap=ap, pad_tol_m=3.0,
+                           pad=(-350, -26), return_reason="battery emergency", connected_policy=True,
+                           current=None, state_t=0, recharges=0, max_speed=0, max_alt=10, flight_s=1163.4,
+                           done_ids=[], forwarded=0, battery=SimpleNamespace(pct=0, reset=Mock()),
+                           radio=None, events=Mock(), _pos=lambda: pos, _set=Mock(), _broadcast_status=Mock())
+    for name in ("_recharge_allowed", "_begin_recharge", "_pad_errors", "_over_pad"):
+        setattr(node, name, getattr(companion.Companion, name).__get__(node))
+    return node
 
+
+def test_home_landing_on_the_launch_pad_recharges_after_90_seconds(monkeypatch):
     pytest.importorskip("rclpy")
     pytest.importorskip("uavx_interfaces.msg")
     from uavx_swarm.nodes import companion
 
-    rc = {"enabled": True, "max_cycles": 2, "pad_s": 25, "to_pct": 100}
-    sc = {"mission": {"detection_at_gcs": True}}
-    node = SimpleNamespace(mode="gcs", cfg={"recharge": rc}, sc=sc, ap=SimpleNamespace(armed=False),
-                           pad=(-350, -26), return_reason="battery emergency", connected_policy=True,
-                           current=None, state_t=0, recharges=0, max_speed=0, max_alt=10, flight_s=1163.4,
-                           done_ids=[], forwarded=0, battery=SimpleNamespace(pct=0, reset=Mock()),
-                           radio=None, events=Mock(), _pos=lambda: (-352.26, -26, 0), _set=Mock())
-    node._recharge_allowed = companion.Companion._recharge_allowed.__get__(node)
-    node._begin_recharge = companion.Companion._begin_recharge.__get__(node)
+    node = _landing_node(companion, (-352.26, -26, 0))
     monkeypatch.setattr(companion, "now_s", lambda _: 10.0)
     companion.Companion._st_landing(node)
     node._set.assert_called_once_with("RECHARGE", cycle=1)
-    monkeypatch.setattr(companion, "now_s", lambda _: 34.9)
+    monkeypatch.setattr(companion, "now_s", lambda _: 99.9)
     companion.Companion._st_recharge(node)
     node.battery.reset.assert_not_called()
-    monkeypatch.setattr(companion, "now_s", lambda _: 35.0)
+    monkeypatch.setattr(companion, "now_s", lambda _: 100.0)
     companion.Companion._st_recharge(node)
     node.battery.reset.assert_called_once_with(100.0)
     node._set.assert_called_with("READY")
+    node._broadcast_status.assert_called_with(urgent=True)
+
+
+@pytest.mark.parametrize("pos,gps", [((-354.5, -26, 0), None),                 # 4.5 m off the pad
+                                     ((-351.0, -26, 0), (-364.0, -26.0))])     # estimate and GPS disagree
+def test_no_charge_off_the_launch_pad(monkeypatch, pos, gps):
+    pytest.importorskip("rclpy")
+    pytest.importorskip("uavx_interfaces.msg")
+    from uavx_swarm.nodes import companion
+
+    node = _landing_node(companion, pos, gps)
+    monkeypatch.setattr(companion, "now_s", lambda _: 10.0)
+    companion.Companion._st_landing(node)
+    node._set.assert_called_once_with("LANDED")
 
 
 def test_waiting_priority_prevents_repeated_newer_pois_from_overtaking():

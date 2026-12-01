@@ -92,7 +92,9 @@ This practice mode uses a 4 ms physics step, a 125 Hz simulated flight-control l
 rounded landing contacts, and low-detail tree visuals. The run directory contains
 the effective scenario, world, and generated meshes. Camera imagery and ground
 contact can differ from the detailed configuration. Actual speed depends on the host.
-Practice pad recharges take 25 simulated seconds. Add `--spare` after `--realtime`
+Pad recharges take 90 simulated seconds (`recharge.pad_s` in `level5.yaml`) and only
+start after the aircraft has disarmed within the pad tolerance of its own launch pad.
+Add `--spare` after `--realtime`
 to stage one reserve UAV on the apron side of the GCS. The planner uses it when
 the primary fleet cannot fill a survey and its relay chain.
 
@@ -104,6 +106,25 @@ The offline test suite needs no simulator and no ROS 2 install. From the `ros2` 
 cd src/uavx_swarm
 python3 -m pytest -q test
 ```
+
+**6. Model-in-the-loop mission checks (no Gazebo, no ArduPilot)**
+
+`tools/model_loop` runs the real companion, GCS, radio, scenario and referee nodes on a
+simulated clock with kinematic aircraft that reproduce ArduPilot's home-relative pose
+(HOME moves at arming) and the practice pads' pre-take-off slide. A full Level 5 mission
+takes under a minute and writes the usual run directory and `summary.json`. It checks
+planning, routing, recovery and scoring logic; it does not model flight dynamics, contact,
+EKF noise or the real-time factor, so a Gazebo/SITL run remains the acceptance test.
+
+```bash
+cd src/uavx_swarm
+python3 tools/model_loop/run.py --seed 42 --spare --creep seed42 --out /tmp/mil_seed42
+python3 tools/model_loop/batch.py --out /tmp/mil --only B0-organizer,S0-spare,S1-uav-failure --seeds 42,7,23
+python3 tools/compare_runs.py BEFORE_RUN_DIR AFTER_RUN_DIR      # before/after table
+```
+
+During a Gazebo run, `python3 tools/inject_schedule.py S1-uav-failure` plays the same
+disturbance schedule through the control panel (`/api/inject`).
 
 ## The levels
 

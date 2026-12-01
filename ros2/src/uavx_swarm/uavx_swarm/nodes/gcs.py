@@ -37,7 +37,8 @@ class Gcs(Node):
         self.radio_p = load_radio_params(self.sc)
         self.map = WorldMap.for_scenario(self.sc)
         self.events = EventBus(self, self.id)
-        self.route = RouteTable(self.id, self.id, RouteParams(**(self.sc.get("routing") or {})))
+        self.route = RouteTable(self.id, self.id, RouteParams(**(self.sc.get("routing") or {})),
+                                max_range_m=self.radio_p.max_range_m)
         self.radio = RadioEndpoint(self, self.id, self._on_radio, self._on_acked,
                                    next_hop=self._next_hop, on_any=self._on_any_frame,
                                    ttl=max(DEFAULT_TTL, self.route.p.max_hops))
@@ -88,7 +89,7 @@ class Gcs(Node):
         self.cplan = ConnectedPlanner(self.relay, self.pos, params, self.sectors, self.lane_spacing)
 
         self.create_subscription(NetworkState, "/radio/network_state",
-                                 lambda msg: self.route.observe_links(msg.links), EVENT_QOS)
+                                 lambda msg: self.route.observe_links(msg.links, now_s(self)), EVENT_QOS)
         self.create_subscription(String, "/scenario/poi", self._on_poi, EVENT_QOS)
         self.create_subscription(String, "/scenario/clock", self._on_clock, LATCHED_QOS)
         self.create_timer(float(self.cfg["heartbeat_s"]), self._heartbeat)
@@ -122,11 +123,14 @@ class Gcs(Node):
             return "*"
         t = now_s(self)
         peer = self.route.neighbours.get(final_dst)
-        if peer is not None and self.route.link_available(final_dst) and peer.fresh(t, self.route.p.stale_s) and peer.pdr >= self.route.p.min_usable_pdr:
+        direct = (peer is not None and self.route.link_available(final_dst) and peer.fresh(t, self.route.p.stale_s)
+                  and peer.pdr >= self.route.p.min_usable_pdr)
+        if direct and self.route.link_margin_ok(final_dst):
             return final_dst
-        # The way that UAV's own frames came in is the way back to it.
-        back = self.radio.reverse_hop(final_dst, t)
-        return back if self.route.link_available(back) else ""
+        # The ways that UAV's own frames came in are the ways back to it. Prefer one that
+        # is not about to pass the radio's range cutoff (gcs-29 at t=83 s in the seed-42
+        # practice run went to uav4 at 102.9 m while uav3 at 71 m had carried uav1's frames).
+        return self.route.pick_hop([*self.radio.reverse_hops(final_dst, t), final_dst if direct else ""])
 
     def _on_any_frame(self, pkt: RadioPacket) -> None:
         if int(pkt.hops) == 0 and pkt.src != self.id and (pkt.final_dst or pkt.dst) == "*":
@@ -303,8 +307,13 @@ class Gcs(Node):
                    if p["owner"] == uid and p["status"] in ("PENDING", "ASSIGNED", "DETECTED")]
         work = self.cplan.work
         assigned_relay = work is not None and uid in work.goals and uid != work.surveyor
+        last_state = u["status"].get("state")
+        # A grounded aircraft that drops off the network is not an in-flight failure; the
+        # referee scores the two separately.
+        airborne = last_state not in ("LANDED", "RECHARGE", "READY", "PREFLIGHT", "BOOT") and u["pos"][2] >= 1.0
         self.events.emit("UAV_DECLARED_LOST", uav=uid, detection_s=round(detection_s, 2), reason=reason,
-                         orphans=orphans, was_relay=assigned_relay or u["role"] == "RELAY", role=u["role"])
+                         orphans=orphans, was_relay=assigned_relay or u["role"] == "RELAY", role=u["role"],
+                         last_state=last_state, airborne=airborne)
         if orphans:
             self.recovery_pending.append({"lost": uid, "pois": orphans, "declared_t": t})
         self.dirty = True
@@ -355,14 +364,16 @@ class Gcs(Node):
         fleet = []
         for u in self.uavs.values():
             status = u["status"]
+            # An aircraft flying its lost-link procedure is self-managed until it reports in.
+            state = "RECONNECT" if status.get("reconnecting") else status.get("state", "")
             fleet.append(UavView(u["id"], tuple(u["pos"]), u["alt"], u["pad"],
-                                 batt=float(status.get("batt", 100.0)), state=status.get("state", ""),
+                                 batt=float(status.get("batt", 100.0)), state=state,
                                  link=u["link"], motion_done=status.get("motion_done"),
                                  connected=bool(status.get("connected"))
                                  and t - u["status_t"] <= self.cfg["fail_timeout_s"],
                                  endurance_min=status.get("endurance_min"),
                                  recharges=int(status.get("recharges", 0)), battery_rth=bool(status.get("battery_rth")),
-                                 reserve=u["reserve"]))
+                                 reserve=u["reserve"], motion_outcome=status.get("motion_outcome")))
         pois = {p["id"]: PoiView(p["id"], tuple(p["pos"][:2]), p["priority"], p["survey_s"],
                                  p["status"], p["known_t"]) for p in self.pois.values()}
         plan = self.cplan.plan(t, fleet, [p for p in pois.values() if self.pois[p.id].get("visible", True)],
@@ -396,6 +407,9 @@ class Gcs(Node):
             row = {"poi_id": pid, "pos": poi["pos"], "priority": poi["priority"],
                    "effective_priority": pois[pid].effective_priority(t),
                    "owner": poi["owner"], "status": status}
+            deferred = self.cplan.deferred_jobs.get(pid)
+            if deferred and not poi["owner"] and status not in ("DONE", "REPORTED"):
+                row["reason"] = deferred["reason"]      # pending with a reason, not silently idle
             if self.poi_queue_view.get(pid) != row:
                 self.poi_queue_view[pid] = row
                 self.events.emit("POI_QUEUE", **row)
