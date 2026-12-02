@@ -45,6 +45,11 @@ ROTATE_EXTRA_PCT = 6.0          # rotate a relay out this far above its fold tri
 IDLE_HOLD_S = 45.0              # an idle aircraft with charge to spare waits this long for new work
 LAUNCH_INTERVAL_S = 20.0        # apron take-off spacing assumed until take-offs are measured
 LOW_LANE_ALT_M = 8.0            # south-lane take-offs leave the apron this high
+LAND_BY_STALL_S = 30.0          # ... and a member has had no admissible leg this long
+LAND_BY_REAL_FRACTION = 0.7     # a formation still moving is abandoned when 0.7 x its fold misses
+LAND_BY_SLACK_S = 20.0          # the fold estimate is conservative (the measured folds took ~0.5-0.7 of
+                                # it): a working formation is abandoned once its fold would end this
+                                # long after the land-by time, i.e. at the end of the run
 APRON_INBOUND_M = 80.0          # a self-managed return this close to its pad holds apron take-offs
 BATTERY_WEIGHT_M = 3.0          # relay roles: metres of travel one % of charge is worth at the far end
 
@@ -395,13 +400,15 @@ class ConnectedPlanner:
             finished = w.sector is None and pid not in active
             if unavailable or finished:
                 del self.works[pid]
+        self._land_by_guard(ready, out)
 
         waiting = [job for pid, job in active.items() if pid not in self.works]
         jobs = sorted(waiting, key=lambda job: self._concurrent_rank(job, t))
         gather = self._gather_job(jobs, t, out)
         if gather is not None:
             # Start no other job: running jobs finish, idle aircraft charge, then this one flies.
-            jobs = [gather]
+            # An emergency (priority 5) still goes first: it is never held behind a gather.
+            jobs = [j for j in jobs if j.priority >= 5 and j.id != gather.id] + [gather]
         held = self._final_reserve(ready)
         for job in jobs:
             sweep = next((w for w in self.works.values() if w.sector), None)
@@ -482,6 +489,32 @@ class ConnectedPlanner:
         self._move_batch(ready, spare, returning="park", separated=separated, homeward=homeward)
         self._escalate_returns(t, ready, spare, out, "park", patience=2.0)
         return self._output(out)
+
+    def _land_by_guard(self, ready: dict, out: Plan) -> None:
+        """A job still in progress whose aircraft, folded home from where they are now, would
+        land after the land-by time (end_s) is abandoned and its aircraft go home now. A job
+        is admitted only if it can finish and land, but a chain that stalls on the way out
+        uses up that margin; this keeps the end of the mission safe anyway."""
+        if math.isinf(self.p.end_s):
+            return
+        for pid, w in list(self.works.items()):
+            here = {uid: ready[uid].pos for uid in w.goals if uid in ready and ready[uid].airborne}
+            if not here:
+                continue
+            fold = self._fold_s(here, ready)
+            finish = 0.0 if w.sector else (w.job.survey_s if w.surveying else 0.0)
+            end = self.mission_t + finish
+            stalled = any(self.now - self.blocked_since.get(uid, self.now) >= LAND_BY_STALL_S for uid in w.goals)
+            if end + LAND_BY_REAL_FRACTION * fold <= self.p.end_s and (
+                    end + fold <= self.p.end_s + LAND_BY_SLACK_S or not stalled):
+                continue                 # on schedule, or still moving with a realistic fold in time
+            del self.works[pid]
+            self.going_home.update(here)
+            if not w.sector:
+                self.deferred_jobs[pid] = {"t": self.now, "fleet": frozenset(),
+                                           "reason": "insufficient mission time to finish and land (abandoned)"}
+            out.events.append(("WORK_ABANDONED", {"target": pid, "reason": "fold home would miss the land-by time",
+                                                  "fold_s": round(fold, 1), "aircraft": sorted(here)}))
 
     def _idle_hold(self, u: UavView, waiting) -> float:
         """A relay still on station with charge to spare stays up while a job is waiting, so
