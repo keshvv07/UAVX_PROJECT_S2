@@ -41,6 +41,9 @@ from ..relay_plan import LIVE, RelayPlanner, RelayParams
 from ..radio_model import load_radio_params
 from ..world_map import WorldMap
 
+ARUCO_DEFAULTS = {"enabled": False, "dictionary": "DICT_4X4_50", "ids": 50, "plate_m": 5.0,
+                  "board_m": 4.6, "marker_frac": 0.85}
+
 READY_STATES = {"READY", "ARMING", "TAKEOFF", "NAVIGATE", "SURVEY", "HOLD", "MOVE", "RETURN", "LANDING"}
 
 
@@ -74,7 +77,9 @@ class ScenarioManager(Node):
             self.relay = RelayPlanner(load_radio_params(self.sc), RelayParams(**self.sc["relay"]), self.map)
             self.mast = tuple(self.sc["gcs"]["position_m"])
             self.relay.set_gcs(self.mast)
+        self.aruco = dict(ARUCO_DEFAULTS, **(self.sc.get("aruco") or {}))
         self._draw_targets()
+        self._assign_marker_ids()
         self.pending_pois = sorted(self.sc["pois"], key=lambda p: p["appear_s"])
         for stale in ("disturbances", "hidden_disturbances"):
             if self.sc.get(stale):
@@ -190,6 +195,50 @@ class ScenarioManager(Node):
                                f"({at_start} from t=0, the rest in {window[0]:.0f}-{window[1]:.0f} s) "
                                f"-> target_field.json")
 
+    def _assign_marker_ids(self) -> None:
+        """Each site carries one ArUco plate. The scheduled sites take ids 0..n-1 in a seeded
+        shuffle (a new layout every run, like the organisers' ids 0-9); emergency PoIs take
+        the next free ids. The ids are ground truth: the swarm is never told them, the GCS
+        reads them off the survey image."""
+        if not self.aruco["enabled"]:
+            return
+        pois = [p for p in self.sc["pois"] if p.get("marker_id") is None]
+        ids = list(range(len(pois)))
+        random.Random(self.seed * 7919 + 17).shuffle(ids)
+        for poi, mid in zip(sorted(pois, key=lambda p: p["id"]), ids):
+            poi["marker_id"] = mid
+        self.next_marker_id = max((p["marker_id"] for p in self.sc["pois"]), default=-1) + 1
+        path = os.path.join(self.run_dir, "target_field.json")
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                field = json.load(fh)
+            by_id = {p["id"]: p.get("marker_id") for p in self.sc["pois"]}
+            for p in field.get("targets", []):
+                p["marker_id"] = by_id.get(p["id"])
+            field["aruco"] = {"dictionary": self.aruco["dictionary"]}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(field, fh, indent=2)
+
+    def _marker_model(self, poi: dict) -> str:
+        """SDF file for a PoI's ground target: the red plate, and on it a white board with
+        the site's ArUco marker (texture written next to the SDF)."""
+        mid = poi.get("marker_id")
+        if not self.aruco["enabled"] or mid is None:
+            return self.marker_sdf
+        import cv2
+        from ..camera_vision import aruco_plate_image
+        folder = os.path.join(self.run_dir, "markers")
+        os.makedirs(folder, exist_ok=True)
+        png = os.path.abspath(os.path.join(folder, f"aruco_{mid}.png"))
+        sdf_path = os.path.abspath(os.path.join(folder, f"aruco_{mid}.sdf"))
+        if not os.path.isfile(sdf_path):
+            img = aruco_plate_image(mid, self.aruco["dictionary"], 600, float(self.aruco["marker_frac"]))
+            cv2.imwrite(png, cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+            plate, board = float(self.aruco["plate_m"]), float(self.aruco["board_m"])
+            with open(sdf_path, "w", encoding="utf-8") as fh:
+                fh.write(ARUCO_SDF.format(mid=mid, plate=plate, board=board, png=png))
+        return sdf_path
+
     # ---------------------------------------------------------------- clock
     def _on_status(self, uid: str, msg: String) -> None:
         try:
@@ -234,7 +283,7 @@ class ScenarioManager(Node):
         if poi["id"] in self.spawned:
             return
         x, y = poi["pos_m"][:2]
-        req = (f'sdf_filename: "{self.marker_sdf}", name: "poi_{poi["id"]}", '
+        req = (f'sdf_filename: "{self._marker_model(poi)}", name: "poi_{poi["id"]}", '
                f'pose: {{position: {{x: {x}, y: {y}, z: 0.0}}}}')
         cmd = ["gz", "service", "-s", f"/world/{self.world}/create", "--reqtype", "gz.msgs.EntityFactory",
                "--reptype", "gz.msgs.Boolean", "--timeout", "5000", "--req", req]
@@ -275,6 +324,7 @@ class ScenarioManager(Node):
             self.poi_pub.publish(msg)
         self.events.emit("POI_APPEARED", poi_id=poi["id"], true_pos=poi["pos_m"], reported=body["reported_m"],
                          priority=poi["priority"], coverable=coverable, emergency=bool(poi.get("emergency")),
+                         marker_id=poi.get("marker_id"),
                          mission_t=round(self._mission_t(), 1) if self.t0 is not None else 0.0)
 
     def _emergency_site(self) -> list:
@@ -356,6 +406,12 @@ class ScenarioManager(Node):
                    "survey_s": float(ev.get("survey_s") or spec.get("survey_s", 20.0)),
                    "appear_s": round(self._mission_t(), 1) if self.t0 is not None else 0.0,
                    "emergency": True}
+            if self.aruco["enabled"]:
+                if self.next_marker_id < int(self.aruco["ids"]):
+                    poi["marker_id"] = self.next_marker_id
+                    self.next_marker_id += 1
+                else:
+                    self.get_logger().warn(f"{poi['id']}: all {self.aruco['ids']} ArUco ids used - red plate only")
             self.sc["pois"].append(poi)
             self._appear(poi)
             return
@@ -395,3 +451,40 @@ def main(args=None):
 
 if __name__ == "__main__":
     main()
+
+
+# The ground target with an ArUco board: the 5 m red plate (seen by colour from far away)
+# and on it a white board carrying the marker, both flat on the ground. The board is a
+# textured plane; camera_vision.read_aruco also reads a mirrored texture.
+ARUCO_SDF = """<?xml version="1.0" ?>
+<sdf version="1.9">
+  <model name="aruco_plate_{mid}">
+    <static>true</static>
+    <link name="link">
+      <visual name="plate">
+        <pose>0 0 0.03 0 0 0</pose>
+        <geometry><box><size>{plate} {plate} 0.04</size></box></geometry>
+        <material>
+          <ambient>0.85 0.05 0.05 1</ambient>
+          <diffuse>0.85 0.05 0.05 1</diffuse>
+          <emissive>0.25 0 0 1</emissive>
+        </material>
+      </visual>
+      <visual name="board">
+        <pose>0 0 0.06 0 0 0</pose>
+        <geometry><plane><normal>0 0 1</normal><size>{board} {board}</size></plane></geometry>
+        <material>
+          <ambient>1 1 1 1</ambient>
+          <diffuse>1 1 1 1</diffuse>
+          <emissive>0.35 0.35 0.35 1</emissive>
+          <pbr><metal>
+            <albedo_map>{png}</albedo_map>
+            <roughness>1.0</roughness>
+            <metalness>0.0</metalness>
+          </metal></pbr>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>
+"""

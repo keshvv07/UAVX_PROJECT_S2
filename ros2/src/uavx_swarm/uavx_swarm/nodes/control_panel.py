@@ -163,7 +163,7 @@ class ControlPanel(Node):
                                            "latency_s": None, "hops": None})
                 if ev["type"] == "POI_QUEUE":
                     poi.update({key: ev[key] for key in ("status", "priority", "effective_priority", "owner")})
-                    for key in ("start_by_s", "reason"):
+                    for key in ("start_by_s", "reason", "marker_id"):
                         poi[key] = ev.get(key)
                 return
             if ev.get("type") == "POI_APPEARED":
@@ -189,6 +189,8 @@ class ControlPanel(Node):
             poi = self.pois.get(ev.get("poi_id") or "")
             if poi is not None:
                 if ev["type"] == "POI_RECEIVED":
+                    if ev.get("marker_id") is not None:
+                        poi["marker_id"] = ev["marker_id"]
                     poi["latency_s"] = ev.get("latency_s")
                     poi["hops"] = ev.get("hops")
                     poi["status"] = "REPORTED"
@@ -421,7 +423,7 @@ PAGE = r"""<!doctype html>
     <section><h2>Points of interest</h2>
       <div class="muted" style="font-size:11px;margin:-4px 0 6px" id="poisum">-</div>
       <table><thead><tr><th>PoI</th><th>Priority</th><th>Type</th><th>Appeared</th><th>Status</th>
-      <th>Surveyor</th><th>Time check</th><th>Report</th><th>Hops</th></tr></thead>
+      <th>Surveyor</th><th>ArUco</th><th>Time check</th><th>Report</th><th>Hops</th></tr></thead>
       <tbody id="pois"></tbody></table>
     </section>
   </div>
@@ -686,10 +688,10 @@ function pois(){
     }
     return `<tr><td><span class="dot" style="background:${col}"></span>${p.id}</td>
       <td>${pri}</td><td>${p.emergency ? '<span style="color:var(--bad)">emergency</span>' : "scheduled"}</td>
-      <td>${mmss(p.appeared_t)}</td><td>${p.status}</td><td>${p.owner || "-"}</td><td>${tc}</td>
+      <td>${mmss(p.appeared_t)}</td><td>${p.status}</td><td>${p.owner || "-"}</td><td>${p.marker_id == null ? "-" : "id " + p.marker_id}</td><td>${tc}</td>
       <td${p.latency_s!=null&&p.latency_s>10?' class="warnrow"':''}>${lat}</td>
       <td>${p.hops==null?"-":p.hops}</td></tr>`;
-  }).join("") || '<tr><td colspan="9" class="muted">none announced yet</td></tr>';
+  }).join("") || '<tr><td colspan="10" class="muted">none announced yet</td></tr>';
 }
 function logs(){
   const el = $("log"), near = el.scrollTop + el.clientHeight > el.scrollHeight - 30;

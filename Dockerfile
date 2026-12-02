@@ -47,6 +47,11 @@ RUN CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" MAKEFLAGS="-j$BUILD_JOBS" bash ros2
 USER root
 RUN rm -f /etc/sudoers.d/uavx && rm -rf /var/lib/apt/lists/*
 USER uavx
+# Verify Jammy's python3-opencv can render and decode a plate in the installed ROS workspace.
+RUN bash /home/uavx/entrypoint.sh python3 -c \
+    "from uavx_swarm.camera_vision import aruco_plate_image, read_aruco; \
+    ids = [hit[0] for hit in read_aruco(aruco_plate_image(23))]; \
+    assert ids == [23], f'ArUco round trip expected ID 23, got {ids}'"
 EXPOSE 8089
 ENTRYPOINT ["/bin/bash", "/home/uavx/entrypoint.sh"]
 CMD ["preflight", "level0"]

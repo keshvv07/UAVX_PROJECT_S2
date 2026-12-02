@@ -205,7 +205,7 @@ class Gcs(Node):
     def _inspect_image(self, u, pkt, image, t):
         import cv2
         import numpy as np
-        from ..camera_vision import locate_markers
+        from .. import camera_vision
 
         pid = image["poi_id"]
         if self.sc["pass"].get("all_reports_relayed") and pkt.hops < 1:
@@ -219,10 +219,25 @@ class Gcs(Node):
         if bgr is None:
             return
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        markers = locate_markers(rgb, image["intrinsics"], *image["pos"], image["yaw"])
+        aruco = self.sc.get("aruco") or {}
+        markers = []
+        if aruco.get("enabled"):
+            # The ArUco plate: its id and centre. Several plates in view: the one nearest the report.
+            markers = camera_vision.locate_aruco(rgb, image["intrinsics"], *image["pos"], image["yaw"],
+                                                 aruco.get("dictionary", camera_vision.DEFAULT_DICTIONARY))
         marker = min(markers, key=lambda m: dist2(m, poi["pos"]), default=None)
-        if marker is None or dist2(marker, poi["pos"]) > 15.0:
+        if marker is not None and dist2(marker, poi["pos"]) > 15.0:
+            marker = None
+        if marker is None and aruco.get("require_id"):
+            self.events.emit("ARUCO_NOT_READ", poi_id=pid, uav=u["id"], plates_seen=len(markers))
             return
+        if marker is None:
+            # No readable plate (too far, blurred, or ArUco off): the red plate by colour.
+            blobs = camera_vision.locate_markers(rgb, image["intrinsics"], *image["pos"], image["yaw"])
+            marker = min(blobs, key=lambda m: dist2(m, poi["pos"]), default=None)
+            if marker is None or dist2(marker, poi["pos"]) > 15.0:
+                return
+        marker_id = marker[5] if len(marker) > 5 else None
         estimate = [round(v, 2) for v in marker[:2]]
         directory = os.path.join(self.get_parameter("run_dir").value, "images")
         os.makedirs(directory, exist_ok=True)
@@ -230,7 +245,8 @@ class Gcs(Node):
         with open(path, "wb") as fh:
             fh.write(data)
         report = {"poi_id": pid, "uav": u["id"], "estimate": estimate, "image": path,
-                  "detect_t": image["capture_t"], "found_while": "gcs_camera"}
+                  "detect_t": image["capture_t"], "found_while": "gcs_camera", "marker_id": marker_id}
+        poi["marker_id"] = marker_id
         self.confirmed_images[pid] = u["id"]
         self.events.emit("POI_DETECTED", **report)
         self._on_report(u, pkt, report, t)
@@ -240,6 +256,14 @@ class Gcs(Node):
         """A find. It may be an announced PoI, or a sighting the swarm made on its own."""
         raw = payload.get("poi_id")
         pid = self._match_sighting(raw, payload.get("estimate"))
+        if payload.get("update"):
+            # A later frame read the ArUco plate of a PoI already reported by colour.
+            if pid in self.pois and payload.get("marker_id") is not None:
+                self.pois[pid]["marker_id"] = payload["marker_id"]
+                self.events.emit("POI_ID_READ", poi_id=pid, uav=u["id"], marker_id=payload["marker_id"],
+                                 hops=int(pkt.hops))
+                self.dirty = True
+            return
         latency = t - float(payload.get("detect_t", t))
         poi = self.pois.get(pid)
         if poi is None:
@@ -251,11 +275,13 @@ class Gcs(Node):
         if poi["status"] != "DONE":
             poi["status"] = "DETECTED"
             poi["found_by"] = poi["found_by"] or u["id"]
+        if payload.get("marker_id") is not None:
+            poi["marker_id"] = payload["marker_id"]
         self.events.emit("POI_RECEIVED", poi_id=pid, sighting=raw, uav=u["id"],
                          latency_s=round(latency, 2), frame_age_s=round(packet_age_s(self, pkt), 2),
                          attempts=int(pkt.attempt), hops=int(pkt.hops), route=list(pkt.route),
                          estimate=payload.get("estimate"), image=payload.get("image"),
-                         found_while=payload.get("found_while"))
+                         found_while=payload.get("found_while"), marker_id=payload.get("marker_id"))
         if payload.get("found_while") == "sweep":
             self._mark_done(pid, u["id"], "surveyed on sweep")
 
@@ -420,7 +446,8 @@ class Gcs(Node):
                 status = "REPORTED"
             row = {"poi_id": pid, "pos": poi["pos"], "priority": poi["priority"],
                    "effective_priority": pois[pid].effective_priority(t),
-                   "owner": poi["owner"], "status": status, "emergency": poi.get("emergency", False)}
+                   "owner": poi["owner"], "status": status, "emergency": poi.get("emergency", False),
+                   "marker_id": poi.get("marker_id")}
             if pid in times and status not in ("DONE", "REPORTED"):
                 start_by = times[pid].get("start_by_s")
                 row["start_by_s"] = None if start_by is None else 10.0 * round(start_by / 10.0)

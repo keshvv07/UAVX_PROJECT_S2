@@ -78,6 +78,29 @@ Vector version: [architecture_time_check.svg](architecture_time_check.svg).
   `allowed` excuses only a PoI that could not fit even if started when it appeared. The
   strict done count and both judgements are in `summary.json` (`metrics.out_of_time`).
 
+ArUco plates (2 Dec 2026, GC1, `aruco:` in `gc1.yaml`):
+
+* **World.** `scenario_manager` gives every site an ArUco id (DICT_4X4_50; the scheduled
+  sites take 0-9 in a seeded shuffle, emergency PoIs the next free ids) and spawns a plate:
+  the 5 m red plate with a 4.6 m white board on it carrying a 3.9 m marker (0.65 m cells,
+  about 9 px each at the 35 m survey height with the 640 px, 1.2 rad camera). The plate SDF
+  and texture are written to `<run>/markers/`. The ids are ground truth in
+  `target_field.json`; the swarm is never told them.
+* **Perception.** `camera_vision.locate_aruco` decodes the plate (OpenCV 4.5 and >= 4.7 APIs;
+  a mirrored texture is read too) and geolocates its centre with the same pinhole
+  projection as the red-plate detector, which remains the fallback. `poi_detector` publishes
+  `PoiDetection.marker_id` (-1 when found by colour only).
+* **Reports.** The companion's `POI_REPORT` carries `marker_id`; a PoI first seen by colour
+  from too high gets a follow-up report when a later frame reads the id (`POI_ID_READ`).
+  The GCS stores the id, the console shows it in the PoI table (ArUco column).
+* **Referee.** `metrics.aruco` counts plates, ids read, correct and wrong;
+  `pass.aruco_ids: read` requires every completed PoI to be reported with its correct id.
+
+Mission-end safety added with it: a job in progress whose formation could no longer fold
+home by the land-by time is abandoned and its aircraft sent home (`WORK_ABANDONED`,
+`ConnectedPlanner._land_by_guard`), and an emergency (priority 5) PoI is never held behind
+a whole-fleet gather.
+
 ## The stack as built
 
 ```

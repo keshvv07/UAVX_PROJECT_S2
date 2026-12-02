@@ -157,6 +157,20 @@ gcs_logic:
                               # before the end is marked NO_TIME and not flown; when every PoI is
                               # done or NO_TIME after the last scheduled one, the fleet lands
 
+# Every site carries an ArUco plate (the organisers' DICT_4X4_50): a white board with the
+# marker on the 5 m red plate. Scheduled sites get ids 0..9 in a seeded shuffle, emergency
+# PoIs the next free ids. The swarm is not told the ids: the GCS reads them off the survey
+# image and reports them. Without a readable plate the red plate is confirmed by colour and
+# reported without an id, unless require_id is true.
+aruco:
+  enabled: true
+  dictionary: DICT_4X4_50
+  ids: 50                      # the dictionary's size
+  plate_m: 5.0                 # red plate
+  board_m: 4.6                 # white board on it ...
+  marker_frac: 0.85            # ... with a 3.9 m marker: 0.65 m cells, ~9 px each at 35 m
+  require_id: false
+
 # Emergency PoIs dropped from the control console (any time, any number). Without a position
 # the site is drawn inside the search area, clear of trees, like the scheduled targets.
 emergency:
@@ -214,6 +228,7 @@ pass:
                                # end with the time left) is reported, not failed. 'allowed' is the
                                # stricter rule: only a PoI that could not fit even from the moment
                                # it appeared. The strict done count is always printed beside it.
+  aruco_ids: read              # every completed PoI reported with its ArUco id, and the id correct
   geolocation_error_m: 4.0
   reports_at_gcs: all
   connected_report_latency_s: 10.0  # Q23, measured end to end over the live mesh

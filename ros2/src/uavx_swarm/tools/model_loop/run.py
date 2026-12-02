@@ -123,6 +123,7 @@ def main(argv=None) -> int:
     index = {i: u["id"] for i, u in enumerate(sc["uavs"], 1)}
     rng = random.Random(args.seed)
     appeared: dict[str, list] = {}
+    plate_ids: dict[str, int] = {}
 
     def locate_markers(rgb, intrinsics, e0, n0, height, yaw, min_area=120):
         """Footprint check from truth, geolocated through the aircraft's own estimate."""
@@ -138,14 +139,31 @@ def main(argv=None) -> int:
                 found.append((e0 + dx + rng.gauss(0, 0.4), n0 + dy + rng.gauss(0, 0.4), 400, 320.0, 240.0))
         return found
 
+    def locate_aruco(rgb, intrinsics, e0, n0, height, yaw, dictionary="DICT_4X4_50"):
+        """The same truth footprint; a plate is read when the camera is low enough for its
+        cells (0.65 m) to cover about 6 px with the 640 px, 1.2 rad camera (<= 70 m)."""
+        uid = index.get(int(rgb[4, 4, 0]))
+        if uid is None or vehicles[uid].pos[2] > 70.0:
+            return []
+        found = []
+        for e, n, area, u, v in locate_markers(rgb, intrinsics, e0, n0, height, yaw):
+            pid = min(appeared, key=lambda k: math.dist(appeared[k], (e - e0 + vehicles[uid].pos[0],
+                                                                      n - n0 + vehicles[uid].pos[1])))
+            if pid in plate_ids:
+                found.append((e, n, area, u, v, plate_ids[pid]))
+        return found
+
     camera_vision.locate_markers = locate_markers
+    camera_vision.locate_aruco = locate_aruco
     detectors = "poi_detector" in sc["components"]
     if detectors:
         # Per-aircraft vision (GC1): the real poi_detector node, fed the same truth footprint.
         from uavx_swarm.nodes import poi_detector
         poi_detector.locate_markers = locate_markers
+        poi_detector.locate_aruco = locate_aruco
     scenario_manager.ScenarioManager._spawn_marker = lambda self, poi, retries=5: (
-        self.spawned.add(poi["id"]), appeared.__setitem__(poi["id"], poi["pos_m"][:2]))
+        self.spawned.add(poi["id"]), appeared.__setitem__(poi["id"], poi["pos_m"][:2]),
+        poi.get("marker_id") is not None and plate_ids.__setitem__(poi["id"], poi["marker_id"]))
     scenario_manager.ScenarioManager._force_disarm = lambda self, uav: vehicles[uav["id"]].force_disarm()
 
     # ---------------------------------------------------------------- nodes

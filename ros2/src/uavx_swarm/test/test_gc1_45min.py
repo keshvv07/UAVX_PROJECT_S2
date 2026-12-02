@@ -66,3 +66,13 @@ def test_a_long_waiting_job_that_needs_most_of_the_fleet_gathers_it():
     assert any(name == "FLEET_GATHER" and row["target"] == "far" for name, row in late.events)
     assert "near" not in late.owners                 # nothing else starts while the fleet gathers
     assert late.owners.get("far")                    # four charged aircraft on the pads: it flies
+
+
+def test_an_emergency_is_not_held_behind_a_fleet_gather():
+    scheduler = planner(gather_after_s=300.0, mission_time_s=3000.0)
+    fleet = [UavView(f"u{i}", (6 * i, 0, 0.0), 25.0, (6 * i, 0), state="READY") for i in range(4)]
+    far = PoiView("far", (300, 0), priority=1)
+    emergency = PoiView("E1", (40, 0), priority=5, known_t=390.0)
+    late = scheduler.plan(400.0, fleet, [far, emergency])
+    assert any(name == "FLEET_GATHER" for name, _ in late.events)
+    assert late.owners.get("E1")                     # the emergency flies first

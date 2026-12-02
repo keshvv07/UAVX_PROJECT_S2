@@ -116,10 +116,12 @@ Status: **done** = implemented and checked; **open** = not yet; **n/a** = nothin
    workspace built, a one-command entrypoint, the control panel's port published, a mounted
    logs volume, and `headless_rendering` on by default. Deferred by choice to the next
    session.
-2. **ArUco markers.** The organisers' targets carry ArUco 4x4_50 plates readable to about
-   25 m; `poi_detector` finds a red ground marker by colour. The detection pipeline and the
-   geolocation are unchanged either way, but reading their plates (and reporting the marker
-   id) would match their world exactly. `cv2.aruco` needs `opencv-contrib`.
+2. **ArUco markers (added 2 Dec 2026, GC1).** Every site carries a DICT_4X4_50 plate (ids
+   0-9 in a seeded shuffle, emergency PoIs the next ids). `camera_vision.locate_aruco` reads
+   the id and the plate centre (OpenCV 4.5 and >= 4.7 APIs, mirrored textures too); the id
+   goes from `poi_detector` (`PoiDetection.marker_id`) through the companion's report to the
+   GCS, the console and the referee (`pass.aruco_ids: read`). Still to check in Gazebo: that
+   the board texture renders and reads from survey height.
 3. **A full Gazebo run of `gc1`.** The offline tests cover pad placement and the live
    route to T10. The full search also needs to exercise the relay handoffs and coverage.
 4. **Licensing note.** The map is generated from the organisers' *coordinates* with our own

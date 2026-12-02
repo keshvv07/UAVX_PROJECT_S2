@@ -11,6 +11,9 @@ Finds the red PoI targets in the nadir survey camera and geolocates them on the 
   3. publish uavx_interfaces/PoiDetection on /<uav>/poi_detections and save a snapshot
      (the imagery that is reported to the GCS) to <run_dir>/images/
 
+With `aruco.enabled` in the scenario, ArUco plates (DICT_4X4_50 by default) are read first:
+their decoded id is written on the snapshot and their centre is geolocated the same way.
+
 Frames taken while the airframe is tilted more than max_tilt_deg are skipped (the flat
 projection assumes a level camera).
 """
@@ -27,7 +30,7 @@ from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from uavx_interfaces.msg import PoiDetection
 
 from ..ap_client import ArduPilotClient
-from ..camera_vision import locate_markers
+from ..camera_vision import DEFAULT_DICTIONARY, locate_aruco, locate_markers
 from ..common import EVENT_QOS, SENSOR_QOS, load_scenario, now_s, spin, uav_by_id
 
 
@@ -48,6 +51,8 @@ class PoiDetector(Node):
         self.max_tilt = math.radians(float(self.get_parameter("max_tilt_deg").value))
         self.period = float(self.get_parameter("process_period_s").value)
         self.snap_period = float(self.get_parameter("snapshot_period_s").value)
+        aruco = sc.get("aruco") or {}
+        self.aruco_dict = aruco.get("dictionary", DEFAULT_DICTIONARY) if aruco.get("enabled") else None
         self.img_dir = os.path.join(self.get_parameter("run_dir").value, "images")
         os.makedirs(self.img_dir, exist_ok=True)
 
@@ -85,9 +90,12 @@ class PoiDetector(Node):
         if abs(roll) > self.max_tilt or abs(pitch) > self.max_tilt:
             return
         rgb = np.frombuffer(bytes(msg.data), dtype=np.uint8).reshape(msg.height, msg.width, 3)
-        found = locate_markers(rgb, self.K, e0, n0, height, self.ap.yaw, self.min_area)
+        # ArUco plates first (decoded id, exact centre); the red plate by colour otherwise.
+        plates = locate_aruco(rgb, self.K, e0, n0, height, self.ap.yaw, self.aruco_dict) if self.aruco_dict else []
+        found = [p[:5] for p in plates] or locate_markers(rgb, self.K, e0, n0, height, self.ap.yaw, self.min_area)
         if not found:
             return
+        ids = {round(p[3]): p[5] for p in plates}
         image_path = ""
         new_target = any(all(math.hypot(e - se, n - sn) > 8.0 for se, sn in self.snap_spots)
                          for e, n, *_ in found)
@@ -97,14 +105,16 @@ class PoiDetector(Node):
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             for east, north, area, u, v in found:
                 cv2.drawMarker(bgr, (int(u), int(v)), (255, 255, 255), cv2.MARKER_CROSS, 24, 2)
-                cv2.putText(bgr, f"({east:.1f}, {north:.1f})", (int(u) + 14, int(v) - 10),
+                label = f"ArUco {ids[round(u)]} " if round(u) in ids else ""
+                cv2.putText(bgr, f"{label}({east:.1f}, {north:.1f})", (int(u) + 14, int(v) - 10),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
             cv2.putText(bgr, f"{self.id}  t={t:.1f}s  h={height:.1f}m", (8, 20),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
             image_path = os.path.join(self.img_dir, f"{self.id}_{t:08.1f}.png")
             cv2.imwrite(image_path, bgr)
-        for east, north, area, _, _ in found:
+        for east, north, area, u, _ in found:
             det = PoiDetection()
+            det.marker_id = int(ids.get(round(u), -1))
             det.header.stamp = msg.header.stamp
             det.header.frame_id = "world_enu"
             det.uav_id = self.id

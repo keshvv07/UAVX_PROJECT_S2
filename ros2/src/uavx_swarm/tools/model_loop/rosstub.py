@@ -262,7 +262,7 @@ RadioPacket = _msg("RadioPacket", src="", dst="", final_dst="", seq=0, kind="", 
 LinkState = _msg("LinkState", a="", b="", distance_m=0.0, snr_db=0.0, pdr=0.0, channel_pdr=0.0, latency_ms=0.0,
                  ber=0.0, extra_loss_db=0.0, up=False, impairment="", nominal_up=False, console_impaired=False)
 NetworkState = _msg("NetworkState", stamp=TimeMsg, nodes=list, links=list)
-PoiDetection = _msg("PoiDetection", header=Header, poi_id="", east_m=0.0, north_m=0.0, pixel_area=0.0,
+PoiDetection = _msg("PoiDetection", header=Header, poi_id="", east_m=0.0, north_m=0.0, pixel_area=0.0, marker_id=-1,
                     image_path="")
 
 

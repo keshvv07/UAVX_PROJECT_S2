@@ -1119,12 +1119,23 @@ class Companion(Node):
             if poi_id is None:
                 return
         self.detections.setdefault(poi_id, []).append((det.east_m, det.north_m))
+        marker_id = int(getattr(det, "marker_id", -1))
         if poi_id in self.reported:
+            first = self.reported[poi_id]
+            if marker_id >= 0 and first.get("marker_id") is None:
+                # Found by colour first (too high to read the plate); the ArUco id came later.
+                first["marker_id"] = marker_id
+                update = {"poi_id": poi_id, "uav": self.id, "marker_id": marker_id, "update": True,
+                          "estimate": [round(det.east_m, 2), round(det.north_m, 2)]}
+                self.events.emit("POI_ID_READ", **update)
+                if self.radio:
+                    self.radio.send(self.gcs_id, "POI_REPORT", update, reliable=True)
             return
         t_det = det.header.stamp.sec + det.header.stamp.nanosec * 1e-9
         report = {"poi_id": poi_id, "uav": self.id, "estimate": [round(det.east_m, 2), round(det.north_m, 2)],
                   "detect_t": round(t_det, 3), "image": det.image_path, "pixel_area": round(det.pixel_area, 1),
-                  "found_while": "sweep" if scanning else "survey"}
+                  "found_while": "sweep" if scanning else "survey",
+                  "marker_id": marker_id if marker_id >= 0 else None}
         self.reported[poi_id] = report
         self.events.emit("POI_DETECTED", **report)
         if self.radio:

@@ -358,6 +358,8 @@ class MissionMonitor(Node):
             p = pois.setdefault(e["poi_id"], {"id": e["poi_id"], "pos_m": e["true_pos"],
                                           "priority": e.get("priority", 1), "hidden": True})
             p["coverable"] = e.get("coverable", True)
+            if e.get("marker_id") is not None:
+                p["marker_id"] = e["marker_id"]
         return list(pois.values())
 
     def _metrics(self) -> dict:
@@ -450,6 +452,10 @@ class MissionMonitor(Node):
                 "report_latency_s": rx[0].get("latency_s") if rx else None,
                 "completed_at_gcs": bool(completed),
                 "image": det[0].get("image") if det else None,
+                "marker_id": p.get("marker_id"),
+                "marker_id_read": next((e.get("marker_id") for e in det + rx + [
+                    e for e in self._ev("POI_ID_READ", self.gcs_id) if e.get("poi_id") == p["id"]]
+                    if e.get("marker_id") is not None), None),
             }
         m["pois"] = pois
         if truth:
@@ -460,6 +466,14 @@ class MissionMonitor(Node):
         if self.sc["mission"].get("detection_at_gcs"):
             m.update(forest_scores(pois, self.gcs_id))
         m["out_of_time"] = self._out_of_time(pois)
+        plates = {k: v for k, v in pois.items() if v["marker_id"] is not None}
+        if plates:
+            read = {k: v for k, v in plates.items() if v["marker_id_read"] is not None}
+            m["aruco"] = {"plates": len(plates), "read": len(read),
+                          "correct": sum(1 for v in read.values() if v["marker_id_read"] == v["marker_id"]),
+                          "wrong": sorted(k for k, v in read.items() if v["marker_id_read"] != v["marker_id"]),
+                          "confirmed_without_id": sorted(k for k, v in plates.items() if v["completed_at_gcs"]
+                                                         and v["marker_id_read"] is None)}
         done_events = self._ev("TASK_DONE")
         # Full mission completion time exists only when every required PoI was completed.
         m["mission_completion_time_s"] = completion_time(pois, [e["t"] for e in done_events], self.t_first_airborne)
@@ -970,6 +984,13 @@ class MissionMonitor(Node):
             e = pois.get(p["emergency_poi"], {})
             check(f"emergency PoI {p['emergency_poi']} surveyed", e.get("surveyed") or e.get("completed_at_gcs"),
                   e.get("detected_t"))
+        if p.get("aruco_ids") == "read" and m.get("aruco"):
+            a = m["aruco"]
+            done = sum(1 for v in pois.values() if v["completed_at_gcs"] and v["marker_id"] is not None)
+            check("ArUco id read for every completed PoI, and correct",
+                  not a["wrong"] and not a["confirmed_without_id"],
+                  f"{a['correct']} correct of {done} completed; wrong {a['wrong']}; "
+                  f"no id {a['confirmed_without_id']}")
         # ---------------------------------------------------- area coverage
         cov = m.get("coverage", {})
         if "coverage_fraction_min" in p:
