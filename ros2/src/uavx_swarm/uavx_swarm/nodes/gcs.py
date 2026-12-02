@@ -11,7 +11,7 @@ from std_msgs.msg import String
 from uavx_interfaces.msg import NetworkState, RadioPacket
 
 from ..common import EVENT_QOS, LATCHED_QOS, EventBus, dist2, load_scenario, now_s, spin
-from ..coverage import lane_spacing_m, partition, sweep_time_s, lanes
+from ..coverage import configured_sectors, lane_spacing_m, sweep_time_s
 from ..mission_plan import ARRIVAL_M, ConnectedParams, ConnectedPlanner, PoiView, UavView
 from ..radio_endpoint import DEFAULT_TTL, RadioEndpoint, packet_age_s
 from ..radio_model import load_radio_params
@@ -62,22 +62,16 @@ class Gcs(Node):
         self.recall_reason = None
         self.dirty = False
         self.last_plan_t = -1e9
+        self.initial_poi_ids = self._initial_pois()
 
         # coverage and relay planning
         self.relay = RelayPlanner(self.radio_p, RelayParams(**(self.sc.get("relay") or {})), self.map)
         self.relay.set_gcs(self.pos)
         self.survey_alt = float(self.cfg["survey_alt_m"]) or min(u["alt"] for u in self.uavs.values())
         self.lane_spacing = lane_spacing_m(self.survey_alt, float(self.cfg["sweep_overlap"]))
-        self.sectors = []
+        self.sectors = configured_sectors(self.map.mission_area if self.map else None, self.cfg, self.pos)
         self.covered_sectors: set[str] = set()
-        if self.cfg["coverage"] and self.map is not None and self.map.mission_area:
-            count = max(1, int(self.cfg["sectors"]))
-            self.sectors = partition(self.map.mission_area, count, self.pos)
-            self.events.emit("COVERAGE_PLAN", sectors={s.id: s.to_list() for s in self.sectors},
-                             survey_alt_m=self.survey_alt, lane_spacing_m=round(self.lane_spacing, 1),
-                             sweep_s={s.id: round(sweep_time_s(lanes(s, self.lane_spacing),
-                                                               self.cfg["speed_mps"], self.pos))
-                                      for s in self.sectors})
+        self.coverage_plan_announced = False
 
         companion = self.sc.get("companion") or {}
         recharge = companion.get("recharge") or {}
@@ -105,6 +99,15 @@ class Gcs(Node):
 
     def _mission_t(self) -> float:
         return now_s(self) - self.t0 if self.t0 is not None else 0.0
+
+    def _initial_pois(self) -> set[str]:
+        ids = {p["id"] for p in self.sc["pois"] if p["appear_s"] <= 0.0}
+        if self.cfg.get("parallel_jobs", 1) > 1:
+            targets = self.sc.get("targets") or {}
+            count = min(int(targets.get("count", 0)), int(targets.get("at_start", 2)))
+            prefix = targets.get("prefix", "T")
+            ids.update(f"{prefix}{i + 1}" for i in range(count))
+        return ids
 
     def _on_poi(self, msg: String) -> None:
         p = json.loads(msg.data)
@@ -305,8 +308,7 @@ class Gcs(Node):
         self.radio.cancel(lambda e: e["kind"] == "TASKS" and e["dst"] == uid)
         orphans = [p["id"] for p in self.pois.values()
                    if p["owner"] == uid and p["status"] in ("PENDING", "ASSIGNED", "DETECTED")]
-        work = self.cplan.work
-        assigned_relay = work is not None and uid in work.goals and uid != work.surveyor
+        assigned_relay = any(uid in work.goals and uid != work.surveyor for work in self._planned_work())
         last_state = u["status"].get("state")
         # A grounded aircraft that drops off the network is not an in-flight failure; the
         # referee scores the two separately.
@@ -322,9 +324,17 @@ class Gcs(Node):
         t = now_s(self)
         if self.t0 is None:
             return
-        # Keep an initial high-priority target from being overtaken by the first sweep lane.
-        if not self.sc["mission"].get("detection_at_gcs") and any(
-                p["appear_s"] == 0.0 and p["id"] not in self.pois for p in self.sc["pois"]):
+        if self.sectors and not self.coverage_plan_announced:
+            self.events.emit("COVERAGE_PLAN", sectors={s.id: s.to_list() for s in self.sectors},
+                             survey_alt_m=self.survey_alt, lane_spacing_m=round(self.lane_spacing, 1),
+                             sweep_s={sector: round(sweep_time_s(points, self.cfg["speed_mps"], self.pos))
+                                      for sector, points in self.cplan.sectors.items()})
+            self.coverage_plan_announced = True
+        # Rank the initial batch together. The clock and the PoI announcements
+        # are different topics, and a missing announcement must not stall flight.
+        if (not self.sc["mission"].get("detection_at_gcs")
+                and self.initial_poi_ids - self.pois.keys()
+                and self._mission_t() < self.cfg["fail_timeout_s"]):
             return
         for u in self.uavs.values():
             if u["last_seen"] is None or u["link"] == "LOST":
@@ -377,8 +387,8 @@ class Gcs(Node):
         pois = {p["id"]: PoiView(p["id"], tuple(p["pos"][:2]), p["priority"], p["survey_s"],
                                  p["status"], p["known_t"]) for p in self.pois.values()}
         plan = self.cplan.plan(t, fleet, [p for p in pois.values() if self.pois[p.id].get("visible", True)],
-                               self.recall_reason)
-        if self.sc["mission"].get("detection_at_gcs"):
+                               self.recall_reason, mission_t=self._mission_t())
+        if self.sc["mission"].get("detection_at_gcs") or self.cfg.get("parallel_jobs", 1) > 1:
             self._publish_relay_changes()
         for name, fields in plan.events:
             if name == "SECTOR_COVERED":
@@ -398,7 +408,7 @@ class Gcs(Node):
             if status in ("PENDING", "ASSIGNED"):
                 if not poi["owner"]:
                     status = "WAITING" if self.cplan.recovery else "QUEUED"
-                elif self.cplan.work and self.cplan.work.surveying:
+                elif (work := self.cplan.work_for(pid)) is not None and work.surveying:
                     status = "SURVEYING"
                 else:
                     status = "DEPLOYING"
@@ -431,10 +441,23 @@ class Gcs(Node):
                     self.events.emit("REALLOCATED", lost=rec["lost"], moved={pid: owner})
                     break
 
+    def _planned_work(self):
+        if self.cfg.get("parallel_jobs", 1) > 1:
+            return self.cplan.works.values()
+        return (self.cplan.work,) if self.cplan.work else ()
+
     def _publish_relay_changes(self):
-        work = self.cplan.work
-        slots = {i: (uid, goal) for i, (uid, goal) in enumerate(
-            ((u, pt) for u, pt in work.goals.items() if u != work.surveyor), 1)} if work else {}
+        slots = {}
+        targets = {}
+        parallel = self.cfg.get("parallel_jobs", 1) > 1
+        for work in self._planned_work():
+            for uid, goal in work.goals.items():
+                if uid == work.surveyor:
+                    continue
+                # Keep a shared relay under one stable slot across all its jobs.
+                slot = self.uavs[uid]["sysid"] if parallel else len(slots) + 1
+                slots[slot] = (uid, goal)
+                targets.setdefault(slot, work.job.id)
         for slot in sorted(self.relay_slots.keys() | slots.keys()):
             old, new = self.relay_slots.get(slot), slots.get(slot)
             if old and new and old[0] == new[0] and dist2(old[1], new[1]) < 3.0:
@@ -444,7 +467,7 @@ class Gcs(Node):
                 kind = "RELAY_RELEASED" if not new else ("RELAY_REALLOCATED" if old else "RELAY_ASSIGNED")
                 self.events.emit(kind, station=slot, previous_uav=old[0] if old else None,
                                  previous_point=old[1] if old else None, uav=new[0] if new else None,
-                                 point=new[1] if new else None, target=work.job.id if work else None)
+                                 point=new[1] if new else None, target=targets.get(slot))
         self.relay_slots = slots
 
     def _send_tasks(self, u: dict, tasks: list) -> None:

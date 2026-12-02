@@ -5,7 +5,8 @@ import math
 from functools import lru_cache
 
 from .radio_model import PLANNING_LINK_FRACTION, predict_pdr
-from .world_map import APRON_OPS_SEPARATION_M, FENCE_SEGMENT_MARGIN_M
+from .world_map import (APRON_OPS_CEILING_M, APRON_OPS_MARGIN_M, APRON_OPS_SEPARATION_M,
+                        FENCE_SEGMENT_MARGIN_M)
 
 Point = tuple[float, float, float]
 Span = tuple[Point, Point]
@@ -44,6 +45,32 @@ class MotionGate:
         self.link_safe.cache_clear()
         self.pair_safe.cache_clear()
         self.link_live.cache_clear()
+
+    @staticmethod
+    def apron_climb_alt(goal_alt: float) -> float:
+        """Stage below the apron ceiling, leaving room for take-off tracking error."""
+        return min(goal_alt, APRON_OPS_CEILING_M - 8.0)
+
+    def apron_exit(self, pos: Point, goal: Point, clearance_m: float, max_leg_m: float) -> Span | None:
+        """Find a clear horizontal exit before the aircraft climbs to relay altitude.
+
+        Use a pad-aligned path through a fence opening. An exit is also used as a
+        reservation when checking whether another pad can launch alongside it.
+        """
+        world = self.relay.map
+        if not world or not world.in_apron_ops(*pos) or world.in_apron_ops(*goal):
+            return None
+        x, y, z = pos
+        x0, x1, y0, y1 = world.apron_box
+        offset = APRON_OPS_MARGIN_M + self.separation_m + 5.0
+        ends = [(max(x - max_leg_m, x0 - offset), y, z),
+                (min(x + max_leg_m, x1 + offset), y, z),
+                (x, max(y - max_leg_m, y0 - offset), z),
+                (x, min(y + max_leg_m, y1 + offset), z)]
+        for end in sorted(ends, key=lambda p: math.dist(p, goal)):
+            if not world.in_apron_ops(*end) and self.free((pos, end), clearance_m):
+                return pos, end
+        return None
 
     def _link_safe(self, a: Span, b: Span, gcs_link: bool = False) -> bool:
         if any(math.dist(p, q) > self.max_link_m for p in a for q in b):

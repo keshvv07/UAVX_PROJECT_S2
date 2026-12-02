@@ -70,6 +70,13 @@ class Sector:
         return [round(self.x0, 1), round(self.x1, 1), round(self.y0, 1), round(self.y1, 1)]
 
 
+def configured_sectors(area, gcs_config: dict, origin) -> list[Sector]:
+    """Expected sectors from the active scenario, even before any events are delivered."""
+    if not area or not gcs_config.get("coverage"):
+        return []
+    return partition(area, gcs_config.get("sectors", 1), origin)
+
+
 def partition(area, n: int, origin=(0.0, 0.0)) -> list[Sector]:
     """Split `area` (x0, x1, y0, y1) into `n` sectors, nearest `origin` first.
 
