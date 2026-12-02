@@ -813,11 +813,19 @@ class Companion(Node):
 
     def _begin_recharge(self) -> None:
         self.recharge_t = now_s(self)
+        rc = self.cfg.get("recharge") or {}
+        full_s = float(rc.get("pad_s", 60.0))
+        if rc.get("proportional"):
+            # Charge what is missing and go: pad_s is a full charge, a top-up takes its share.
+            missing = max(0.0, float(rc.get("to_pct", 100.0)) - self.battery.pct)
+            self.recharge_s = max(float(rc.get("min_s", 15.0)), full_s * missing / 100.0)
+        else:
+            self.recharge_s = full_s
         self._set("RECHARGE", cycle=self.recharges + 1)
 
     def _st_recharge(self) -> None:
         rc = self.cfg["recharge"]
-        if now_s(self) - self.recharge_t < float(rc.get("pad_s", 60.0)):
+        if now_s(self) - self.recharge_t < getattr(self, "recharge_s", float(rc.get("pad_s", 60.0))):
             return
         self.recharges += 1
         self.flight_s = 0.0             # endurance is per sortie: a fresh pack, a fresh count

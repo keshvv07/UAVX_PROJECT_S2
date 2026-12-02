@@ -43,16 +43,19 @@ def test_partition_puts_the_nearest_sector_first():
     assert sectors[0].centre[0] < sectors[-1].centre[0]      # nearest is the western one
 
 
-def test_configured_coverage_uses_the_gc1_map_and_leaves_level5_disabled():
+def test_configured_coverage_follows_the_scenario_switch():
     from uavx_swarm.common import load_scenario
     from uavx_swarm.world_map import WorldMap
 
-    for name, count in (("gc1", 9), ("level5", 0)):
-        scenario = load_scenario(name)
-        world = WorldMap.for_scenario(scenario)
-        sectors = cov.configured_sectors(world.mission_area, scenario["gcs_logic"],
-                                         scenario["gcs"]["position_m"])
-        assert len(sectors) == count
+    gc1 = load_scenario("gc1")
+    world = WorldMap.for_scenario(gc1)
+    mast = gc1["gcs"]["position_m"]
+    # The 45-minute GC1 flies PoI jobs only; with the switch on it would plan nine sectors.
+    assert cov.configured_sectors(world.mission_area, gc1["gcs_logic"], mast) == []
+    assert len(cov.configured_sectors(world.mission_area, {**gc1["gcs_logic"], "coverage": True}, mast)) == 9
+    level5 = load_scenario("level5")
+    assert cov.configured_sectors(WorldMap.for_scenario(level5).mission_area, level5["gcs_logic"],
+                                  level5["gcs"]["position_m"]) == []
 
 
 @pytest.mark.parametrize("parallel_jobs", [1, 2])

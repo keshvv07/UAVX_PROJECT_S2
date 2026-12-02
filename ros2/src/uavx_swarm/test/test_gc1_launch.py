@@ -30,12 +30,12 @@ def test_relays_launch_in_chain_order_and_use_independent_apron_exits():
     planner, fleet, work = setup_formation()
     planner._move_batch(fleet, work.goals, work=work)
     assert list(planner.commands) == ["near", "far"]
-    for task in planner.commands.values():
+    for uid, task in planner.commands.items():
         assert task["takeoff"]
-        assert task["alt"] == 32.0
+        assert task["alt"] == planner._lane_alt(fleet[uid], 35.0)   # 32 m north lane, 8 m south lane
     for uid in planner.commands:
         uav = fleet[uid]
-        fleet[uid] = replace(uav, state="HOLD", pos=(*uav.pad, 32.0))
+        fleet[uid] = replace(uav, state="HOLD", pos=(*uav.pad, planner._lane_alt(uav, 35.0)))
     planner.commands.clear()
     planner._move_batch(fleet, work.goals, work=work)
     assert planner.commands["near"]["pos"][0] > -600.0

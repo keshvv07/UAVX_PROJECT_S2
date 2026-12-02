@@ -67,7 +67,10 @@ class MotionGate:
                 (min(x + max_leg_m, x1 + offset), y, z),
                 (x, max(y - max_leg_m, y0 - offset), z),
                 (x, min(y + max_leg_m, y1 + offset), z)]
-        for end in sorted(ends, key=lambda p: math.dist(p, goal)):
+        # Lane exit first: out through the front edge and away from the other half of the apron.
+        lane = 1.0 if y > (y0 + y1) / 2.0 else -1.0
+        lane_end = (min(x + max_leg_m, x1 + offset), y + lane * 22.0, z)
+        for end in [lane_end] + sorted(ends, key=lambda p: math.dist(p, goal)):
             if not world.in_apron_ops(*end) and self.free((pos, end), clearance_m):
                 return pos, end
         return None

@@ -316,7 +316,10 @@ T10 uses 13 relay aircraft and one surveyor. The routing limit counts 14 links, 
 the report metric counts 13 forwards. The movement guard reserves 6 m below the
 hard radio range for tracking error and checks the map along the planned legs.
 
-The GCS uses one surveyor at a time. Relay deployment, repositioning, and recovery
+GC1 runs two PoI jobs at once and a sector sweep with spare aircraft. Relays leave the
+apron nearest station first and the surveyor last, timed to reach its target as the
+chain completes. A low aircraft sends only its own formation home; if it gets no guarded
+leg home for 20 s, the whole fleet folds as before. Relay deployment, repositioning, and recovery
 consume mission time. Reaching the northeast target is a geometry check; full coverage
 and all PoI reports within the GC1 limits still require a completed Gazebo run.
 The referee records unexpected airborne route loss in

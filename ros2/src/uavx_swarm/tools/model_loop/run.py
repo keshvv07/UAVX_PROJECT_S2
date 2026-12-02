@@ -37,6 +37,14 @@ CREEP = {
     "seed42": {"uav6": (0.0212, -0.0167), "*": (0.05, 0.0)},
     # Every aircraft slides 5 cm/s east on its pad until its first take-off window (35 s).
     "pads": {"*": (0.05, 0.0)},
+    # GC1 Gazebo practice run gc1_practice_20261201_193217 (5 mm sphere feet, ground mu 1.0),
+    # timeseries.csv truth over each aircraft's first 160 s on the pad: uav9/uav10 and
+    # uav13/uav14 close on each other at 0.029 m/s and touched (1.49 m) at 157 s and 160 s.
+    "gc1_gazebo": {"uav1": (0.0575, -0.0011), "uav2": (0.0298, -0.0105), "uav3": (0.0235, -0.0146),
+                   "uav4": (0.0256, 0.0133), "uav5": (0.0252, -0.0136), "uav6": (0.0365, 0.0097),
+                   "uav7": (0.0352, -0.0070), "uav8": (0.0256, -0.0133), "uav9": (0.0239, 0.0144),
+                   "uav10": (0.0236, -0.0145), "uav11": (0.0234, -0.0147), "uav12": (0.0359, 0.0064),
+                   "uav13": (0.0239, 0.0143), "uav14": (0.0243, -0.0141)},
     "none": {},
 }
 SCENARIOS = ("level5", "gc1")

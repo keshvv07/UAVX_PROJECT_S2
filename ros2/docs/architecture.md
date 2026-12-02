@@ -7,8 +7,41 @@ out the radio emulator that carries all swarm traffic.
 
 ![UAV-X Stage 2 architecture as built](architecture_as_built.png)
 
-Vector version: [architecture_as_built.svg](architecture_as_built.svg). The path to the
-organisers' `uavsim` environment is in the last section.
+Vector version: [architecture_as_built.svg](architecture_as_built.svg). The module
+(software) view is in the next section, and the path to the organisers' `uavsim`
+environment is in the last section.
+
+## Software architecture (modules)
+
+![UAV-X software architecture](architecture_software.png)
+
+Vector version: [architecture_software.svg](architecture_software.svg). Each node is one
+OS process; the libraries are imported by the nodes and by the model-in-the-loop harness
+(`tools/model_loop`), so the same planner, gate, radio and referee code runs in Gazebo and
+in the offline runs. Imports, from the code:
+
+| Node | Libraries it imports |
+|---|---|
+| `companion` | `ap_client`, `common`, `mission_plan`, `motion_watch`, `radio_endpoint`, `radio_model`, `routing`, `world_map` |
+| `gcs` | `camera_vision`, `common`, `coverage`, `mission_plan`, `radio_endpoint`, `radio_model`, `relay_plan`, `routing`, `world_map` |
+| `radio_net` | `common`, `radio_backend`, `radio_model`, `world_map` |
+| `scenario_manager` | `common`, `radio_model`, `relay_plan`, `world_map` |
+| `control_panel` | `common`, `radio_model`, `world_map` |
+| `mission_monitor` | `common`, `coverage`, `forest_metrics`, `radio_model`, `referee_checks`, `routing`, `world_map` |
+| `poi_detector` | `ap_client`, `camera_vision`, `common` |
+| `pov_viewer` | `common`, `pov_grid` |
+| `bench_check` | `ap_client`, `common` |
+
+Inside the library layer: `mission_plan` → `connected_motion`, `relay_plan`, `coverage`;
+`connected_motion` → `radio_model`, `world_map`; `relay_plan` and `radio_backend` →
+`radio_model`; `radio_model` and `radio_endpoint` → `common`; `common` → `world_map`;
+`ap_client` → `world_frame`, `common`.
+
+GC1 planning (2 Dec 2026): the GCS runs two PoI jobs at once (`gcs_logic.parallel_jobs`)
+plus a sector sweep with spare aircraft. Relays leave the apron nearest station first and
+the surveyor last, timed to reach its target as the chain completes. A low aircraft sends
+only its own formation home (`ConnectedPlanner._low_aircraft`); if it gets no guarded leg
+home for 20 s the whole fleet folds as before.
 
 ## The stack as built
 

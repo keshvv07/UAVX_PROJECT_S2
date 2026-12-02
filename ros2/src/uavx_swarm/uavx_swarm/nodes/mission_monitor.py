@@ -76,6 +76,9 @@ class MissionMonitor(Node):
         self.min_sep_flight = math.inf
         self.min_sep_flight_pair = None
         self.collisions = 0
+        # Pad creep: how far each aircraft slid while parked (truth), from where it last settled.
+        self.parked_at: dict[str, tuple] = {}
+        self.parked_drift: dict[str, float] = {}
         self.contact_pairs = set()
         self.previous_tick = None
         self.forest_scoring = bool(self.sc["mission"].get("detection_at_gcs"))
@@ -226,6 +229,11 @@ class MissionMonitor(Node):
             self.prev_truth[u] = (x, y, z, ts)
             st = self.status.get(u, {})
             airborne = z > 1.0 and st.get("state") not in FINAL
+            if z < 0.5 and not st.get("armed"):
+                rest = self.parked_at.setdefault(u, (x, y))
+                self.parked_drift[u] = max(self.parked_drift.get(u, 0.0), math.hypot(x - rest[0], y - rest[1]))
+            elif z >= 0.5:
+                self.parked_at.pop(u, None)
             if airborne:
                 self.airborne_s[u] += dt
                 self.t_first_airborne = self.t_first_airborne or t
@@ -408,6 +416,9 @@ class MissionMonitor(Node):
         m["min_separation_in_flight_m"] = None if self.min_sep_flight is math.inf else round(self.min_sep_flight, 2)
         m["apron_operations_rule"] = bool(self.map is not None and self.map.apron_ops)
         m["collisions"] = self.collisions
+        worst = max(self.parked_drift.items(), key=lambda kv: kv[1], default=(None, 0.0))
+        m["max_parked_drift_m"] = round(worst[1], 2)       # pad creep while disarmed on the ground
+        m["max_parked_drift_uav"] = worst[0]
         m["geofence_violations"] = self.fence_violations
         if self.map is not None:
             m["obstacle_collisions"] = len(self.obstacle_hits)

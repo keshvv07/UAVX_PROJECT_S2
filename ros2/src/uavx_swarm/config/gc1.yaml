@@ -35,8 +35,8 @@ description: >
 map: forest_rescue
 world: uavx_forest
 seed: random
-duration_s: 2100             # work stops at gcs_logic.mission_time_s (1500 s); 14 aircraft need
-                             # the rest to fold home and land on the 6 m pad grid
+duration_s: 2700             # 45 min: PoIs appear until 30 min (1800 s), work stops at
+                             # gcs_logic.mission_time_s (2500 s), the rest is for landing
 panel_port: 8089
 radio_backend: internal
 
@@ -109,8 +109,9 @@ companion:
     reserve_pct: 8.0
   recharge:                    # Q7 against Q19: a 20 min aircraft, PoIs appearing for longer
     enabled: true
-    pad_s: 90.0
-    max_cycles: 2
+    pad_s: 90.0                # every charge on the pad takes 90 s and fills the pack
+    park_below_pct: 100.0      # every landing on the pad charges: no aircraft waits half empty
+    max_cycles: 8
 
 routing:                       # ETX distance-vector (routing.py)
   window_s: 5.0
@@ -128,18 +129,29 @@ relay:                         # relay anchor geometry (relay_plan.py)
 
 gcs_logic:
   speed_mps: 10.0
-  coverage: true
+  coverage: false              # no sector sweeps: every flight serves a PoI (sweeps flew empty lanes)
   sectors: 9                   # 3 x 3 grid, sized for the 20-minute battery and return reserve
   survey_alt_m: 35.0
   sweep_overlap: 0.3
   max_relays: 13
   parallel_jobs: 2
+  idle_hold_s: 10.0            # an aircraft without a job goes home to charge, it does not hover
+  topup_below_pct: 95.0        # an aircraft on its pad below this charges before its next job
+  gather_after_s: 480.0        # a job needing more than half the fleet (T10) waited this long:
+                               # start no other job until the fleet is home, charged and can fly it
+  caterpillar_relays: 8        # chains this long leave the apron farthest station first
+  max_leg_m: 80.0              # longer guarded legs: fewer stops over 1 km of forest
+  low_battery_pct: 55.0        # below this: no surveys, only relay stations nearest the GCS
+  takeoff_lanes: false         # safer: one exit lane (two lanes cut launch time but closed to 18.7 m)
+  chain_hold_s: 0.0            # safer: chains fold home; no mid-chain relay swaps
+  final_reserve: 0             # off: with the last PoI at 30 min the pads need no hold
+  final_reserve_lead_s: 300.0  # (only used when final_reserve > 0)
   match_radius_m: 25.0
   fail_timeout_s: 8.0
   lost_timeout_s: 45.0        # leave time for a temporary console outage to clear
   min_battery_pct: 30.0
-  poi_window_s: 760.0
-  mission_time_s: 1500.0
+  poi_window_s: 1800.0        # the last PoI appears at 30 min
+  mission_time_s: 2600.0      # work stops; a job only starts if it can also land by 2680 s
   replan_interval_s: 1.0
 
 # The fixed PoI is at (+485 east, +485 north) in world ENU metres. The surveyor
@@ -156,7 +168,10 @@ pois:
 targets:
   count: 9
   at_start: 2
-  appear_window_s: [30.0, 700.0]
+  appear_window_s: [30.0, 1800.0]
+  last_at_s: 1800.0            # the last PoI appears at exactly 30 min ...
+  last_near_gcs: true          # ... at the generated site nearest the GCS
+  late_near_gcs: true          # later reports come from sites nearer the GCS
   min_separation_m: 15.0
   min_tree_m: 6.0
   priority: [1, 3]
