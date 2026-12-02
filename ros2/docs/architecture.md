@@ -1,8 +1,14 @@
 # UAV-X Stage 2 software architecture
 
 What actually runs, and where the flowchart in `UAV-X_SITL_Architecture_Flowchart_1.pdf`
-needs correcting. Read the second section before using that diagram in the Stage 2 report:
-two of its labels describe a link the stack does not use.
+needs correcting. Use the diagram below in the Stage 2 report instead of that flowchart: the
+flowchart labels the physics link as MAVLink, draws two nodes that do not exist, and leaves
+out the radio emulator that carries all swarm traffic.
+
+![UAV-X Stage 2 architecture as built](architecture_as_built.png)
+
+Vector version: [architecture_as_built.svg](architecture_as_built.svg). The path to the
+organisers' `uavsim` environment is in the last section.
 
 ## The stack as built
 
@@ -61,26 +67,32 @@ positions to decide what a link does, and the referee, which needs them to judge
 | ns-3 as a conditional branch feeding link conditions | The channel is the internal model (`radio_model.py`), which shares its equations and numbers with the Stage 1 simulator and is what the results are validated against. `radio_backend.py` is the documented seam where ns-3 goes; selecting it fails loudly rather than falling back, so a run can never report numbers from a channel it did not use. Q26 permits ns-3, it does not require it. |
 | Not shown at all | **radio_net** - the node that actually decides whether a frame arrives. The diagram shows DDS carrying "mission & mode commands" between the GCS and the UAVs, but no swarm traffic crosses DDS: it crosses the emulated radio, which is the whole point. |
 | Not shown at all | **scenario_manager** (mission clock, the PoI field; no disturbances of its own), **control_panel** (now required by Q32-Q35), **mission_monitor** (the referee), and the **map** as one artefact shared by Gazebo, the planner, the radio and the referee. |
+| Not shown at all | **poi_detector** per UAV (camera → HSV blob → pinhole geolocation → report), **ros_gz_bridge** (camera, navsat, baro, mag, rangefinder, odometry), the shared **micro-ROS agent** (UDP 2019) that carries AP_DDS, and **MAVProxy** per UAV. |
+| "mission terrain (landslide scenario)" and "IMU / GPS / LiDAR" | The worlds are `uavx_forest` (the organisers' 1 km forest, GC1), `uavx_forest_500` (Level 5) and `uavx_disaster` (quake_town, used by demo3d). There is no LiDAR: each UAV has IMU, GPS, barometer, magnetometer, a downward camera and a rangefinder (GC1 drops the rangefinder). |
+| "MISSION PLANNER / GCS (operator) … manual override available" | There is no Mission Planner and no operator override. `gcs` is an autonomous node, and the web control panel (:8089) can only inject disturbances. |
 | "COMMAND STATUS == COMPLETED?" / "LOOP 2 - not completed → hold & re-poll" | Right in spirit, wrong in shape. There is no poll-until-complete loop. The GCS re-plans on a 1 Hz supervise tick and on every event that changes the fleet (a PoI appears, a report arrives, a UAV goes quiet, a battery gets low), and a companion holds if its route to the GCS goes down. |
 | "MISSION COMPLETE → GCS DASHBOARD REPORT" | The run ends when every UAV is down or the watchdog fires, and the referee writes `summary.json` with a PASS/FAIL per criterion plus the figures. The live dashboard is the control panel, which is for the evaluator during the run, not a report after it. |
 
 Everything else in the flowchart - one ArduPilot SITL instance per UAV, one shared Gazebo
-world, DDS as the autopilot interface, the GCS and manual override - matches.
+world, DDS as the autopilot interface and a GCS that tasks the swarm - matches.
 
 ## Communication strategy, in numbers
 
-GC1 uses the organisers' 100 m radio range (Q13). The farthest permitted PoI spawn,
-T10, is at (485, 485) m ENU, 1207 m from the mast.
+GC1 uses the organisers' 100 m radio range (Q13, `R_COMM`). The GCS mast is at
+(-615, 0) m. The farthest permitted PoI spawn, T10, is at (485, 485) m ENU, 1202 m
+from the mast.
 
 ```
-GCS mast -> west-edge midpoint   112 m     1 relay for a live link
-GCS mast -> area centre          610 m     6 relays
-GCS mast -> T10 (485, 485)       1207 m    13 relays
+GCS mast -> west-edge midpoint   115 m     1 relay for a live link
+GCS mast -> area centre          615 m     6 relays
+GCS mast -> T10 (485, 485)       1202 m    13 relays
 ```
 
-The normal hop spacing is about 90 m. The first hop has less horizontal reach
-because it climbs from the 10 m antenna to the 60 m relay altitude. A live chain to
-T10 uses 13 relays and one surveyor. Insufficient relay coverage leaves the target queued.
+The normal hop spacing is 90 m. The first hop reaches 78 m horizontally because it
+climbs from the 10 m antenna to the 60 m relay altitude. A live chain to T10 uses
+13 relays and one surveyor. Insufficient relay coverage leaves the target queued.
+All of these follow `R_COMM`: at 60 m T10 is unreachable with 14 UAVs, at 150 m it
+needs fewer relays (`test_rcomm_fence_scenery.py`).
 
 The GCS checks a conservative connected subgraph for each batch of movements. It
 checks radio range, map attenuation and separation across different positions along
@@ -122,3 +134,24 @@ That is not a detail: the two maps in this repository put their origin in differ
 a frame that disagrees with the Gazebo world converts every position goal into a latitude
 and longitude somewhere else entirely. `test_scenarios.py` checks the map, the world file
 and the loaded frame against each other for every scenario.
+
+## Aligning with the organisers' `uavsim`
+
+The organisers' environment (`meity_grand_challenge` with `uavsim`) runs the same ArduPilot
+SITL and Gazebo Harmonic foundation, but each drone is reachable only over MAVLink
+(UDP 14650 + 10·i, listed in `manifest.json`) with `ros2_native: false`. It flies the
+`ardupilot_iris_gimbal` vehicle, places ArUco 4x4_50 markers (ids 0-9) that appear between
+30 s and 30 min, reads R_SAFE, R_COMM and T_MAX_BATTERY from `test/params.yaml`, and defines
+the required logs in `LOGGING.md`. The target keeps the swarm logic and changes its edges:
+
+![UAV-X on the organisers' uavsim](architecture_target_uavsim.png)
+
+| Part | Action | Change |
+|---|---|---|
+| fleet adapter | Replace | pymavlink per drone from `manifest.json` instead of AP_DDS services and the micro-ROS agent |
+| perception | Replace | gimbal camera and `cv2.aruco` DICT_4X4_50; the report carries the marker id and image |
+| companion logic | Keep | state machine, routing, relay hold, battery rules |
+| params loader | Add | R_SAFE, R_COMM and T_MAX_BATTERY from `test/params.yaml` at start-up |
+| comms layer | Adapt | R_COMM gate on positions from each drone's own telemetry instead of Gazebo odometry |
+| gcs planner | Adapt | search first (no reported PoI positions) and keep searching until the last marker can appear |
+| team logger | Add | `/team/mission`, `/team/report` and `/team/comms` as in `LOGGING.md`, next to the `uavsim` run log |
