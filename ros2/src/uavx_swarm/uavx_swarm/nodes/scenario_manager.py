@@ -159,6 +159,25 @@ class ScenarioManager(Node):
             appear = 0.0 if i < at_start else round(rng.uniform(float(window[0]), float(window[1])), 1)
             made.append({**site, "priority": rng.randint(int(pri[0]), int(pri[1])) if isinstance(pri, list) else int(pri),
                          "survey_s": survey_s, "appear_s": appear})
+        last_at = spec.get("last_at_s")
+        late = [p for p in made if p["appear_s"] > 0.0]
+        if spec.get("late_near_gcs") and late:
+            # Same sites, same times: the later a report comes in, the nearer its site, so a site
+            # reported late can still be surveyed and the fleet landed before the mission ends.
+            gx, gy = self.sc["gcs"]["position_m"][:2]
+            times = sorted(p["appear_s"] for p in late)
+            for site, when in zip(sorted(late, key=lambda p: -math.dist(p["pos_m"][:2], (gx, gy))), times):
+                site["appear_s"] = when
+        if last_at is not None and late:
+            latest = max(late, key=lambda p: p["appear_s"])
+            if spec.get("last_near_gcs"):
+                # The final report comes from the site nearest the GCS: a far chain cannot be
+                # built, surveyed and folded home in the minutes left before the mission ends.
+                gx, gy = self.sc["gcs"]["position_m"][:2]
+                chosen = min(late, key=lambda p: math.dist(p["pos_m"][:2], (gx, gy)))
+                chosen["appear_s"], latest["appear_s"] = latest["appear_s"], chosen["appear_s"]
+                latest = chosen
+            latest["appear_s"] = float(last_at)
         self.sc["pois"].extend(made)
         self.sc["pois"].sort(key=lambda p: p["appear_s"])
         if self.sc["mission"].get("detection_at_gcs"):

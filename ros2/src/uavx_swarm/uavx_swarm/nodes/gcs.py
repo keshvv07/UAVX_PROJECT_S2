@@ -79,7 +79,8 @@ class Gcs(Node):
             self.cfg, companion.get("battery"), clearance_m=float(companion.get("obstacle_clearance_m", 8.0)),
             recharge_max_cycles=int(recharge.get("max_cycles", 3)) if recharge.get("enabled") else 0,
             pad_arrival_m=float(self.sc["pass"].get("pad_error_m", ARRIVAL_M)),
-            separation_m=float(self.sc["pass"].get("min_separation_m", 20.0)))
+            separation_m=float(self.sc["pass"].get("min_separation_m", 20.0)),
+            end_s=float(self.sc.get("duration_s") or float("inf")) - 20.0)
         self.cplan = ConnectedPlanner(self.relay, self.pos, params, self.sectors, self.lane_spacing)
 
         self.create_subscription(NetworkState, "/radio/network_state",

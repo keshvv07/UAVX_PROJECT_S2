@@ -19,10 +19,11 @@ GCS mast → area centre          615 m     6 relays
 GCS mast → T10 (485, 485)       1202 m    13 relays
 ```
 
-The **14-UAV fleet** plans 13 relays and one surveyor for T10, which spawns at mission
-start in the northeast. The other nine PoIs are generated from the seed. The GCS
-admits each flight leg and relay move using a live route to the mast. Work beyond
-available relay coverage remains queued.
+The **14-UAV fleet** runs two PoI jobs at once (`gcs_logic.parallel_jobs`), shorter
+relay chains first, and sweeps sectors with aircraft left over. T10, which spawns at
+mission start in the northeast, needs 13 relays and one surveyor, the whole fleet. The
+other nine PoIs are generated from the seed. The GCS admits each flight leg and relay
+move using a live route to the mast. Work beyond available relay coverage remains queued.
 
 ## What this simulates
 
