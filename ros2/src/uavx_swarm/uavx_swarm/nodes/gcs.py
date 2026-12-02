@@ -116,7 +116,8 @@ class Gcs(Node):
             return
         self.pois[p["id"]] = {"id": p["id"], "pos": p["reported_m"][:2], "priority": int(p.get("priority", 1)),
                               "survey_s": float(p.get("survey_s", 20.0)), "status": "PENDING", "owner": None,
-                              "known_t": now_s(self), "found_by": None}
+                              "known_t": now_s(self), "found_by": None, "emergency": bool(p.get("emergency")),
+                              "known_mission_t": round(self._mission_t(), 1)}
         self.events.emit("POI_KNOWN", poi_id=p["id"], pos=p["reported_m"][:2], priority=p.get("priority", 1))
         self.dirty = True
 
@@ -387,7 +388,9 @@ class Gcs(Node):
                                  reserve=u["reserve"], motion_outcome=status.get("motion_outcome")))
         pois = {p["id"]: PoiView(p["id"], tuple(p["pos"][:2]), p["priority"], p["survey_s"],
                                  p["status"], p["known_t"]) for p in self.pois.values()}
-        plan = self.cplan.plan(t, fleet, [p for p in pois.values() if self.pois[p.id].get("visible", True)],
+        times = self._time_check(t, pois)
+        plan = self.cplan.plan(t, fleet, [p for p in pois.values() if self.pois[p.id].get("visible", True)
+                                          and self.pois[p.id]["status"] != "NO_TIME"],
                                self.recall_reason, mission_t=self._mission_t())
         if self.sc["mission"].get("detection_at_gcs") or self.cfg.get("parallel_jobs", 1) > 1:
             self._publish_relay_changes()
@@ -396,7 +399,7 @@ class Gcs(Node):
                 self.covered_sectors.add(fields["sector"])
             self.events.emit(name, **fields)
         for pid, poi in self.pois.items():
-            if poi["status"] not in ("DONE", "UNFOUND"):
+            if poi["status"] not in ("DONE", "UNFOUND", "NO_TIME"):
                 poi["owner"] = plan.owners.get(pid)
                 if poi["owner"] and poi["status"] == "PENDING":
                     poi["status"] = "ASSIGNED"
@@ -417,9 +420,14 @@ class Gcs(Node):
                 status = "REPORTED"
             row = {"poi_id": pid, "pos": poi["pos"], "priority": poi["priority"],
                    "effective_priority": pois[pid].effective_priority(t),
-                   "owner": poi["owner"], "status": status}
+                   "owner": poi["owner"], "status": status, "emergency": poi.get("emergency", False)}
+            if pid in times and status not in ("DONE", "REPORTED"):
+                start_by = times[pid].get("start_by_s")
+                row["start_by_s"] = None if start_by is None else 10.0 * round(start_by / 10.0)
+            if status == "NO_TIME":
+                row["reason"] = poi.get("no_time_reason", "")
             deferred = self.cplan.deferred_jobs.get(pid)
-            if deferred and not poi["owner"] and status not in ("DONE", "REPORTED"):
+            if deferred and not poi["owner"] and status not in ("DONE", "REPORTED", "NO_TIME"):
                 row["reason"] = deferred["reason"]      # pending with a reason, not silently idle
             if self.poi_queue_view.get(pid) != row:
                 self.poi_queue_view[pid] = row
@@ -441,6 +449,31 @@ class Gcs(Node):
                     rec.update(to=owner, version=self.uavs[owner]["version"])
                     self.events.emit("REALLOCATED", lost=rec["lost"], moved={pid: owner})
                     break
+
+    def _time_check(self, t: float, pois: dict) -> dict:
+        """Can each open PoI still be flown, surveyed and folded home before the end? A PoI
+        that cannot is marked NO_TIME once (time only runs out) and is not flown; the rest
+        carry their latest start for the console. Off unless gcs_logic.time_check."""
+        if not self.cfg.get("time_check") or self.t0 is None:
+            return {}
+        mt = self._mission_t()
+        out = {}
+        for pid, poi in self.pois.items():
+            if poi["status"] in ("DONE", "UNFOUND", "NO_TIME", "DETECTED"):
+                continue
+            check = self.cplan.time_check(pois[pid], mt)
+            out[pid] = check
+            if check["fits"] or poi["owner"] or self.cplan.work_for(pid) is not None:
+                continue
+            poi["status"] = "NO_TIME"
+            poi["no_time_reason"] = check["reason"]
+            self.events.emit("POI_NO_TIME", poi_id=pid, priority=poi["priority"],
+                             emergency=poi.get("emergency", False), known_mission_t=poi.get("known_mission_t"), mission_t=round(mt, 1),
+                             needed_s=check["needed_s"], min_s=check["min_s"], left_s=check["left_s"],
+                             reason=check["reason"])
+            self.get_logger().warn(f"{pid}: not enough mission time ({check['reason']}) - not flown")
+            self.dirty = True
+        return out
 
     def _planned_work(self):
         if self.cfg.get("parallel_jobs", 1) > 1:
@@ -480,15 +513,20 @@ class Gcs(Node):
         if self.recall_reason:
             return
         mt = self._mission_t()
-        all_done = bool(self.pois) and all(p["status"] == "DONE" for p in self.pois.values())
+        closed = ("DONE", "NO_TIME") if self.cfg.get("time_check") else ("DONE",)
+        all_done = bool(self.pois) and all(p["status"] in closed for p in self.pois.values())
         all_done = all_done and all(s.id in self.covered_sectors for s in self.sectors)
+        no_time = sorted(pid for pid, p in self.pois.items() if p["status"] == "NO_TIME")
         # Allow the final announcement to arrive on the next scenario tick.
         recall_at = self.cfg["mission_time_s"] - self.cfg.get("return_reserve_s", 0.0)
         final_announced = all(p["id"] in self.pois for p in self.sc["pois"]
                               if p["appear_s"] == self.cfg["poi_window_s"])
         if (all_done and final_announced and mt >= self.cfg["poi_window_s"]) or mt >= recall_at:
-            self.recall_reason = "area covered and all PoIs done" if all_done else "mission time"
-            self.events.emit("RECALL", reason=self.recall_reason, mission_t=round(mt, 1))
+            if all_done and no_time:
+                self.recall_reason = f"every PoI done or out of time ({len(no_time)} out of time)"
+            else:
+                self.recall_reason = "area covered and all PoIs done" if all_done else "mission time"
+            self.events.emit("RECALL", reason=self.recall_reason, mission_t=round(mt, 1), out_of_time=no_time)
             self.dirty = True
 
 

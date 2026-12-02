@@ -25,7 +25,7 @@ def test_gc1_runs_45_minutes_with_the_last_poi_at_30_minutes():
     assert sc["targets"]["last_at_s"] == 1800.0
     assert sc["gcs_logic"]["mission_time_s"] < sc["duration_s"]          # time left to land
     rc = sc["companion"]["recharge"]
-    assert rc["park_below_pct"] >= 100.0 and rc["pad_s"] == 90.0 and not rc.get("proportional") and rc["max_cycles"] >= 6
+    assert rc["park_below_pct"] >= 100.0 and rc["pad_s"] == 30.0 and not rc.get("proportional") and rc["max_cycles"] >= 6
 
 
 def test_a_ready_aircraft_below_the_top_up_level_charges_first():

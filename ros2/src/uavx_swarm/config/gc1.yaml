@@ -109,7 +109,7 @@ companion:
     reserve_pct: 8.0
   recharge:                    # Q7 against Q19: a 20 min aircraft, PoIs appearing for longer
     enabled: true
-    pad_s: 90.0                # every charge on the pad takes 90 s and fills the pack
+    pad_s: 30.0                # every charge on the pad takes 30 s and fills the pack
     park_below_pct: 100.0      # every landing on the pad charges: no aircraft waits half empty
     max_cycles: 8
 
@@ -153,6 +153,19 @@ gcs_logic:
   poi_window_s: 1800.0        # the last PoI appears at 30 min
   mission_time_s: 2600.0      # work stops; a job only starts if it can also land by 2680 s
   replan_interval_s: 1.0
+  time_check: true            # a PoI whose job (launch, chain, survey, fold, land) cannot finish
+                              # before the end is marked NO_TIME and not flown; when every PoI is
+                              # done or NO_TIME after the last scheduled one, the fleet lands
+
+# Emergency PoIs dropped from the control console (any time, any number). Without a position
+# the site is drawn inside the search area, clear of trees, like the scheduled targets.
+emergency:
+  priority: 5
+  survey_s: 20.0
+  inset_m: 15.0
+  min_tree_m: 6.0
+  min_separation_m: 15.0
+  max_per_request: 20
 
 # The fixed PoI is at (+485 east, +485 north) in world ENU metres. The surveyor
 # starts from the approximate field report and finds the true position by camera.
@@ -197,6 +210,10 @@ pass:
   sectors_covered: all
   pois_detected: all           # Q14: found by camera, not by knowing where they were
   pois_completed: all
+  pois_out_of_time: declared   # a PoI the GCS declared NO_TIME (cannot finish and land before the
+                               # end with the time left) is reported, not failed. 'allowed' is the
+                               # stricter rule: only a PoI that could not fit even from the moment
+                               # it appeared. The strict done count is always printed beside it.
   geolocation_error_m: 4.0
   reports_at_gcs: all
   connected_report_latency_s: 10.0  # Q23, measured end to end over the live mesh

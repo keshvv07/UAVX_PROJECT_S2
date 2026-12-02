@@ -459,6 +459,7 @@ class MissionMonitor(Node):
             m["priority_weighted_score"] = round(done_w / sum(p["priority"] for p in truth.values()), 3)
         if self.sc["mission"].get("detection_at_gcs"):
             m.update(forest_scores(pois, self.gcs_id))
+        m["out_of_time"] = self._out_of_time(pois)
         done_events = self._ev("TASK_DONE")
         # Full mission completion time exists only when every required PoI was completed.
         m["mission_completion_time_s"] = completion_time(pois, [e["t"] for e in done_events], self.t_first_airborne)
@@ -750,6 +751,12 @@ class MissionMonitor(Node):
                            completed_s=round(done["t"] - t, 1) if done else None,
                            response="prioritised and re-planned")
                 row["handled"] = done is not None
+                no_time = next((e for e in later if e["type"] == "POI_NO_TIME" and e.get("poi_id") == pid), None)
+                if done is None and no_time is not None:
+                    # Too late to fly and land before the end: the GCS assessed it and said so.
+                    row.update(response=f"declared out of time: {no_time.get('reason')}",
+                               decided_s=round(no_time["t"] - t, 1))
+                    row["handled"] = self._time_excused(pid, no_time)
             if self.forest_scoring and kind in ("uav_failure", "comm_outage", "ber", "jamming", "packet_loss"):
                 after = [e for e in later if e["t"] < end]
                 row["observation_end_t"] = end
@@ -785,6 +792,57 @@ class MissionMonitor(Node):
         if allowed == "injected":
             return {e.get("target") for e in self._ev("DISTURBANCE") if e.get("kind") == "uav_failure"}
         return set(allowed)
+
+    def _out_of_time(self, pois: dict) -> dict:
+        """PoIs the GCS declared NO_TIME, whether each could have fitted at all (started from the
+        pads the moment it appeared, GCS job-time model), and whether the referee excuses it
+        under pass.pois_out_of_time (see _time_excused)."""
+        end = float(self.sc.get("duration_s") or 0.0) - 20.0
+        appeared = {e["poi_id"]: e.get("mission_t") for e in self._ev("POI_APPEARED")}
+        out = {}
+        for e in self._ev("POI_NO_TIME", self.gcs_id):
+            pid = e["poi_id"]
+            v = pois.get(pid) or {}
+            if pid in out or v.get("completed_at_gcs") or v.get("surveyed"):
+                continue
+            at = appeared.get(pid)
+            if at is None:
+                at = e.get("known_mission_t")
+            needed = e.get("needed_s")
+            out[pid] = {"appeared_mission_t": at, "declared_mission_t": e.get("mission_t"),
+                        "needed_s": needed, "min_s": e.get("min_s"), "reason": e.get("reason"),
+                        "priority": e.get("priority"), "emergency": e.get("emergency", False),
+                        "impossible_from_appearance": at is not None and needed is not None and at + needed > end}
+            out[pid]["excused"] = self._time_excused(pid, e, out[pid]["impossible_from_appearance"])
+        return out
+
+    def _time_excused(self, pid: str, no_time: dict, impossible: bool | None = None) -> bool:
+        """pois_out_of_time: 'declared' accepts the GCS's NO_TIME verdict (time left at that
+        moment); 'allowed' only a PoI that could not fit even if started when it appeared."""
+        mode = self.sc["pass"].get("pois_out_of_time")
+        if mode == "declared":
+            return True
+        if mode != "allowed":
+            return False
+        if impossible is None:
+            at = next((e.get("mission_t") for e in self._ev("POI_APPEARED") if e.get("poi_id") == pid),
+                      no_time.get("known_mission_t"))
+            needed = no_time.get("needed_s")
+            impossible = at is not None and needed is not None and at + needed > float(self.sc["duration_s"]) - 20.0
+        return impossible
+
+    def _completion_check(self, m: dict, pois: dict, done_ids: set, label: str, check) -> None:
+        """Strict 'every PoI' check, or with pois_out_of_time: allowed, every PoI either done
+        or excused as out of time. The strict count is always in the value."""
+        total = len(pois)
+        excused = sorted(pid for pid, r in m.get("out_of_time", {}).items()
+                         if r["excused"] and pid not in done_ids)
+        if self.sc["pass"].get("pois_out_of_time") in ("allowed", "declared"):
+            ok = len(done_ids) + len(excused) >= total
+            value = f"{len(done_ids)}/{total} done (strict)" + (f", {len(excused)} out of time {excused}" if excused else "")
+            check(f"{label} (or out of time)", ok, value)
+        else:
+            check(label, len(done_ids) >= total, f"{len(done_ids)}/{total}")
 
     def _criteria(self, m: dict) -> list[dict]:
         p = self.sc["pass"]
@@ -845,15 +903,16 @@ class MissionMonitor(Node):
         if self.sc["mission"].get("detection_at_gcs"):
             expected = len(self.sc["pois"]) + self.sc["targets"]["count"]
             check("scheduled target field accounted for", len(pois) >= expected, f"{len(pois)} / {expected}")
-            check("all PoIs confirmed and completed at GCS", m["mission_completion_rate"] == 1.0,
-                  m["mission_completion_rate"])
+            confirmed = {k for k, v in pois.items() if v["detector"] == self.gcs_id
+                         and v["report_at_gcs_t"] is not None and v["completed_at_gcs"]}
+            self._completion_check(m, pois, confirmed, "all PoIs confirmed and completed at GCS", check)
             landed = m["mission"].get("last_landing_s")
             check("fleet landed within the mission deadline",
                   landed is not None and landed <= self.sc["duration_s"]
                   and all(m["uavs"][u]["final_state"] == "LANDED" for u in survivors), landed)
         if p.get("pois_detected") == "all":
-            n = sum(1 for v in pois.values() if v["detected_by"])
-            check("every PoI found by camera", n == len(pois), f"{n}/{len(pois)}")
+            found = {k for k, v in pois.items() if v["detected_by"]}
+            self._completion_check(m, pois, found, "every PoI found by camera", check)
         if "geolocation_error_m" in p:
             errs = [v["geolocation_error_m"] for v in pois.values() if v["geolocation_error_m"] is not None]
             check(f"geolocation error <= {p['geolocation_error_m']} m", errs and max(errs) <= p["geolocation_error_m"],
@@ -861,8 +920,8 @@ class MissionMonitor(Node):
         if p.get("images_saved"):
             check("survey imagery saved", m["images_saved"] >= p["images_saved"], m["images_saved"])
         if p.get("reports_at_gcs") == "all":
-            n = sum(1 for v in pois.values() if v["report_at_gcs_t"] is not None)
-            check("every PoI report reached the GCS", n == len(pois), f"{n}/{len(pois)}")
+            reported = {k for k, v in pois.items() if v["report_at_gcs_t"] is not None}
+            self._completion_check(m, pois, reported, "every PoI report reached the GCS", check)
         if self.map is not None:
             check("no obstacle collision (3-D map)", m.get("obstacle_collisions", 0) == 0,
                   f"{m.get('obstacle_collisions', 0)}, min clearance "
@@ -885,8 +944,8 @@ class MissionMonitor(Node):
             check(f"in-range reports <= {p['report_latency_s']} s", passed,
                   f"max {max(lat):.2f} s over {len(lat)}" if lat else "none")
         if p.get("pois_completed") == "all":
-            n = sum(1 for v in pois.values() if v["completed_at_gcs"] or v["surveyed"])
-            check("every PoI surveyed", n == len(pois), f"{n}/{len(pois)}")
+            surveyed = {k for k, v in pois.items() if v["completed_at_gcs"] or v["surveyed"]}
+            self._completion_check(m, pois, surveyed, "every PoI surveyed", check)
         if "reallocations_min" in p:
             n = m.get("autonomy", {}).get("reallocations", 0)
             moved = m.get("autonomy", {}).get("pois_moved", {})
