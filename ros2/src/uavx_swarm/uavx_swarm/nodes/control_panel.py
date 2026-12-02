@@ -30,6 +30,7 @@ in the evaluators' container (`docker run -p 8089:8089`). On a shared machine, s
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -56,6 +57,7 @@ ALLOWED = {
     "clear_impairments": set(),
 }
 MAX_EVENTS = 600
+PORT_TRIES = 10            # 8089, then 8090 ... 8098 if an earlier run still holds the port
 
 
 class ControlPanel(Node):
@@ -104,12 +106,34 @@ class ControlPanel(Node):
         except ImportError:                                            # pragma: no cover
             pass
 
-        self.httpd = ThreadingHTTPServer((host, port), _make_handler(self))
-        self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.httpd, self.port = self._serve(host, port)
         shown = "localhost" if host in ("0.0.0.0", "") else host
-        self.get_logger().info(f"control panel on http://{shown}:{port}  "
-                               f"(UAV kill switch, bit error rate, loss, jamming, battery, new PoI)")
+        self.url = f"http://{shown}:{self.port}"
+        try:
+            with open(os.path.join(self.run_dir, "panel_url.txt"), "w", encoding="utf-8") as fh:
+                fh.write(self.url + "\n")
+        except OSError:
+            pass
+        self.events.emit("PANEL_READY", url=self.url, port=self.port, requested_port=port)
+        banner = "=" * 64
+        self.get_logger().warn(f"\n{banner}\n  CONTROL PANEL: {self.url}\n"
+                               f"  (kill switch, BER, loss, jamming, battery, emergency PoIs)\n{banner}")
+
+    def _serve(self, host: str, port: int):
+        """Start the HTTP server on `port`, or on the next free one if an earlier run still
+        holds it (a stale container or a crashed launch), so the panel never silently fails."""
+        last = None
+        for candidate in range(port, port + PORT_TRIES):
+            try:
+                httpd = ThreadingHTTPServer((host, candidate), _make_handler(self))
+            except OSError as exc:
+                last = exc
+                self.get_logger().error(f"control panel: port {candidate} busy ({exc.strerror}) - trying the next one")
+                continue
+            httpd.daemon_threads = True
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            return httpd, candidate
+        raise RuntimeError(f"control panel: no free port in {port}-{port + PORT_TRIES - 1}: {last}")
 
     # ---------------------------------------------------------------- inputs
     def _on_status(self, uid: str, msg: String) -> None:
@@ -201,10 +225,18 @@ class ControlPanel(Node):
     def snapshot(self) -> dict:
         with self._lock:
             uavs = []
+            relays = {ev["uav"]: ev for ev in self.relay_slots.values() if ev.get("uav")}
+            surveying = {p.get("owner"): p["id"] for p in self.pois.values()
+                         if p.get("owner") and p.get("status") not in ("DONE", "NO_TIME")}
             for uid in self.uav_ids:
                 st = dict(self.status.get(uid) or {})
                 st["id"] = uid
                 st["color"] = self.colors.get(uid)
+                # The GCS assigns roles per job: show the live one (relay station / surveyor).
+                if uid in surveying:
+                    st["task"] = f"survey {surveying[uid]}"
+                elif uid in relays:
+                    st["task"] = f"relay R{relays[uid]['station']} → {relays[uid].get('target') or '-'}"
                 uavs.append(st)
             area = list(self.map.mission_area) if self.map and self.map.mission_area else None
             chain = next((e for e in reversed(self.log) if e.get("type") == "CHAIN_PLANNED"), None)
@@ -232,6 +264,10 @@ class ControlPanel(Node):
                              "duration_s": self.sc.get("duration_s"), "map": self.sc.get("map")},
                 "forest_console": bool(self.sc["mission"].get("detection_at_gcs")),
                 "injections": self.injections,
+                "panel_url": self.url,
+                "jobs": sorted({ev.get("target") for ev in self.relay_slots.values() if ev.get("target")}
+                               | set(surveying.values())),
+                "relays_on_station": len(relays),
                 "events": self.log[-80:],
             }
 
@@ -409,6 +445,7 @@ PAGE = r"""<!doctype html>
   <span class="pill" id="net">-</span>
   <span class="pill" id="chain">-</span>
   <span class="muted" style="margin-left:auto" id="conn">connecting...</span>
+  <span class="pill" id="url">-</span>
 </header>
 <main>
   <div style="display:flex;flex-direction:column;gap:12px">
@@ -416,7 +453,7 @@ PAGE = r"""<!doctype html>
     <section id="relay_section" hidden><h2>Relay changes</h2><div id="relay_changes" style="white-space:pre-line"></div></section>
     <section><h2>Fleet</h2>
       <table><thead><tr><th>UAV</th><th>state</th><th>role</th><th>batt</th><th>route</th>
-      <th>buf</th><th>sweep</th><th></th></tr></thead><tbody id="fleet"></tbody></table>
+      <th>buf</th><th>task</th><th></th></tr></thead><tbody id="fleet"></tbody></table>
     </section>
     <section><h2>Points of interest</h2>
       <div class="muted" style="font-size:11px;margin:-4px 0 6px" id="poisum">-</div>
@@ -601,7 +638,7 @@ function draw(){
     const [x, y] = relay.point;
     cx.strokeStyle = "#58a6ff"; cx.setLineDash([3,3]);
     cx.beginPath(); cx.arc(X(x), Y(y), 6, 0, 7); cx.stroke(); cx.setLineDash([]);
-    cx.fillStyle = "#58a6ff"; cx.fillText(`R${relay.station} · ${relay.uav}`, X(x)+8, Y(y)+12);
+    cx.fillStyle = "#58a6ff"; cx.font = "9px sans-serif"; cx.fillText(`R${relay.station}`, X(x)-6, Y(y)+16);
   }
   (S.pois||[]).forEach(p => {
     const done = p.status === "DONE", rep = p.status === "REPORTED";
@@ -628,7 +665,7 @@ function draw(){
     if (u.relay_at){ cx.strokeStyle = c; cx.lineWidth = 1;
       cx.beginPath(); cx.arc(X(u.pos[0]), Y(u.pos[1]), 9, 0, 7); cx.stroke(); }
     cx.fillStyle = dead ? "#6e7681" : "#e6edf3"; cx.font = "10px sans-serif";
-    cx.fillText(`${u.id}${dead ? " X" : ""} ${u.state||""}`, X(u.pos[0])+8, Y(u.pos[1])-6);
+    cx.fillText(`${u.id.replace("uav","")}${dead ? " X" : ""}`, X(u.pos[0])+7, Y(u.pos[1])-6);
   });
 }
 cv.onclick = e => {
@@ -653,7 +690,7 @@ function fleet(){
     const final = ["FAILED","LANDED","DONE"].includes(u.state);
     return `<tr><td><span class="dot" style="background:${c}"></span>${u.id}</td>
       <td>${u.state||"-"}</td><td>${u.role||"-"}</td><td${bc}>${batt}</td><td>${route}</td>
-      <td>${u.pending||0}</td><td>${sw}</td>
+      <td>${u.pending||0}</td><td>${u.task || sw}</td>
       <td><button class="kill" ${final?"disabled":""} onclick="kill('${u.id}')">kill</button></td></tr>`;
   }).join("");
 }
@@ -713,14 +750,17 @@ function head(){
   const r = S.radio || {}, h = r.hops || {}, l = r.latency_ms || {};
   $("net").textContent = `hops max ${h.max??"-"} | fwd ${h.forwarded_frames??0} | lat ${l.mean??"-"} ms`;
   const ch = S.chain;
-  $("chain").textContent = ch ? `chain ${ch.mode} ${ch.points?ch.points.length:0}/${ch.needed} relays` : "chain -";
+  $("chain").textContent = S.forest_console || !ch
+    ? `jobs ${(S.jobs||[]).join(", ") || "-"} | ${S.relays_on_station||0} relays assigned`
+    : `chain ${ch.mode} ${ch.points?ch.points.length:0}/${ch.needed} relays`;
   $("conn").textContent = `${S.injections||0} injections`;
+  $("url").textContent = S.panel_url || location.host;
 }
 async function poll(){
   try {
     const r = await fetch("/api/state"); S = await r.json();
     head(); fleet(); pois(); logs(); fillTargets(); draw();
-  } catch (e) { $("conn").textContent = "simulation not responding"; }
+  } catch (e) { $("conn").textContent = "simulation not responding - is the run still going?"; }
 }
 poll(); setInterval(poll, 1000);
 </script></body></html>
