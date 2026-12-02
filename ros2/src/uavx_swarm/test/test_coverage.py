@@ -43,6 +43,72 @@ def test_partition_puts_the_nearest_sector_first():
     assert sectors[0].centre[0] < sectors[-1].centre[0]      # nearest is the western one
 
 
+def test_configured_coverage_uses_the_gc1_map_and_leaves_level5_disabled():
+    from uavx_swarm.common import load_scenario
+    from uavx_swarm.world_map import WorldMap
+
+    for name, count in (("gc1", 9), ("level5", 0)):
+        scenario = load_scenario(name)
+        world = WorldMap.for_scenario(scenario)
+        sectors = cov.configured_sectors(world.mission_area, scenario["gcs_logic"],
+                                         scenario["gcs"]["position_m"])
+        assert len(sectors) == count
+
+
+@pytest.mark.parametrize("parallel_jobs", [1, 2])
+def test_idle_connected_planner_starts_the_first_sweep(parallel_jobs):
+    from uavx_swarm.mission_plan import ConnectedParams, ConnectedPlanner, UavView
+    from uavx_swarm.radio_model import RadioParams
+    from uavx_swarm.relay_plan import RelayPlanner
+
+    mast = (0, 0, 10)
+    sectors = cov.configured_sectors((20, 60, -15, 15), {"coverage": True}, mast)
+    planner = ConnectedPlanner(RelayPlanner(RadioParams()), mast,
+                               ConnectedParams(survey_alt_m=35, parallel_jobs=parallel_jobs), sectors)
+    aircraft = UavView("surveyor", (0, 0, 35), 35, (0, 0), state="HOLD")
+    plan = planner.plan(0.0, [aircraft], [])
+    assert not plan.owners
+    assert plan.tasks["surveyor"][0]["scan"]
+    assert any(
+        event == "SECTOR_ASSIGNED" and data["sector"] == sectors[0].id
+        and data["uav"] == aircraft.id and data["waypoint"] == 1
+        for event, data in plan.events
+    )
+
+
+def test_referee_counts_all_gc1_sectors_without_the_startup_event():
+    from types import SimpleNamespace
+
+    pytest.importorskip("rclpy")
+    from uavx_swarm.nodes.mission_monitor import MissionMonitor
+
+    sectors = cov.configured_sectors(AREA, {"coverage": True, "sectors": 9}, GCS)
+    node = SimpleNamespace(area_cells=400, area_visited=set(), gcs_id="gcs", uavs=(), status={},
+                           coverage_sectors={sector.id: sector.to_list() for sector in sectors})
+    events = {"SECTOR_COVERED": [
+        {"sector": sectors[0].id, "t": 30},
+        {"sector": "not-in-scenario", "t": 35},
+    ]}
+    node._ev = lambda name, _source: events.get(name, ())
+    metrics = MissionMonitor._coverage_metrics(node)
+    assert metrics["sectors_planned"] == 9
+    assert metrics["sectors_covered"] == 1
+    assert set(metrics["plan"]) == set(metrics["sectors"]) == {sector.id for sector in sectors}
+
+
+def test_gc1_gcs_waits_for_fixed_and_generated_initial_announcements():
+    from types import SimpleNamespace
+
+    pytest.importorskip("rclpy")
+    pytest.importorskip("uavx_interfaces.msg")
+    from uavx_swarm.common import load_scenario
+    from uavx_swarm.nodes.gcs import Gcs
+
+    scenario = load_scenario("gc1")
+    gcs = SimpleNamespace(sc=scenario, cfg=dict(scenario["gcs_logic"], parallel_jobs=2))
+    assert Gcs._initial_pois(gcs) == {"T1", "T2", "T10"}
+
+
 def test_quadrants_are_square_for_four_uavs():
     sectors = cov.partition(AREA, 4, GCS)
     for s in sectors:

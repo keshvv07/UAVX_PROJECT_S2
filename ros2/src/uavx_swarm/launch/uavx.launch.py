@@ -30,8 +30,8 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 from uavx_swarm.common import load_scenario, origin, resolve_scenario
-from uavx_swarm.practice_world import (lighten_scenery, round_landing_feet, simplify_tree_visuals,
-                                       tune_vehicle_sensors)
+from uavx_swarm.practice_world import (lighten_scenery, practice_landing_feet, simplify_tree_visuals,
+                                       tune_ground_friction, tune_vehicle_sensors)
 from uavx_swarm.radio_model import r_comm_override
 from uavx_swarm.sitl_storage import prepare_namespaces
 from uavx_swarm.world_map import WorldMap
@@ -119,6 +119,7 @@ def _launch(context):
     run_dir = _prepare_run_dir(LaunchConfiguration("run_dir").perform(context), scenario)
     base_model = os.path.join(get_package_share_directory("ardupilot_gazebo"), "models", "iris_with_standoffs")
     practice = LaunchConfiguration("realtime_practice").perform(context).lower() in ("1", "true")
+    flat_contacts = practice and scenario_arg == "gc1"
     spare = LaunchConfiguration("practice_spare").perform(context).lower() in ("1", "true")
     if spare and not practice:
         raise ValueError("The reserve aircraft requires realtime_practice")
@@ -136,7 +137,7 @@ def _launch(context):
                 "id": "uav6", "sysid": 6, "instance": 5, "pad_m": [-380.0, 32.0],
                 "cruise_alt_m": 50.0, "color": [0.45, 0.65, 0.95], "reserve": True,
             })
-        base_model = round_landing_feet(base_model, run_dir)
+        base_model = practice_landing_feet(base_model, run_dir, flat_contact=flat_contacts)
     r_comm = r_comm_override()
     if r_comm is not None:
         # Every node reads R_COMM from the environment too; this records it with the run.
@@ -160,6 +161,8 @@ def _launch(context):
                        run_dir, scenario["uavs"])
 
     world_path = _world_file(scenario, run_dir)
+    if flat_contacts:
+        tune_ground_friction(world_path)
     scenery = scenario.get("scenery") or {}
     light = {}
     if scenery and scenario.get("map"):

@@ -3,7 +3,8 @@
 simplify_tree_visuals  every tree as three merged low-poly meshes instead of 1452 DAE meshes
 lighten_scenery        a thinned forest, one grass tile, the boundary posts as one mesh
 tune_vehicle_sensors   camera rate / far clip and the rangefinder for every aircraft
-round_landing_feet     rounded leg tips for ground contact at the 4 ms practice step
+practice_landing_feet  Level 5 rounded tips or wider flat GC1 tips at the 4 ms practice step
+tune_ground_friction   grip for the GC1 practice tips on the world's single ground plane
 """
 import copy
 import math
@@ -186,8 +187,26 @@ def tune_vehicle_sensors(sdf: str, sensors: dict | None) -> str:
     return sdf
 
 
-def round_landing_feet(source_dir, run_dir):
-    """Preserve the Iris leg envelope and friction, using a rounded tip for ground contact."""
+PRACTICE_PAD_FRICTION = 2.0
+PRACTICE_PAD_WIDTH_M = 0.035
+
+
+def _set_grip(collision):
+    friction = collision.find("surface/friction/ode")
+    for axis in ("mu", "mu2"):
+        friction.find(axis).text = str(PRACTICE_PAD_FRICTION)
+
+
+def tune_ground_friction(world_path):
+    """Increase grip without introducing a second collision surface at the apron."""
+    doc = ET.parse(world_path)
+    ground = doc.find("./world/model[@name='ground_plane']/link/collision")
+    _set_grip(ground)
+    doc.write(world_path, encoding="utf-8", xml_declaration=True)
+
+
+def practice_landing_feet(source_dir, run_dir, *, flat_contact=False):
+    """Preserve touchdown height, with flat high-grip feet on the tight GC1 apron."""
     source = Path(source_dir)
     out = Path(run_dir) / "models" / "iris_practice"
     out.mkdir(exist_ok=True)
@@ -205,7 +224,14 @@ def round_landing_feet(source_dir, run_dir):
         foot.set("name", leg.get("name") + "_tip")
         geo = foot.find("geometry")
         geo.clear()
-        ET.SubElement(ET.SubElement(geo, "sphere"), "radius").text = str(radius)
+        if flat_contact:
+            # Several stable contact points resist rocking on closely spaced GC1 pads.
+            # Keep the sole below the cylinder and at the original leg's bottom.
+            size = ET.SubElement(ET.SubElement(geo, "box"), "size")
+            size.text = f"{PRACTICE_PAD_WIDTH_M} {PRACTICE_PAD_WIDTH_M} {2 * radius}"
+            _set_grip(foot)
+        else:
+            ET.SubElement(ET.SubElement(geo, "sphere"), "radius").text = str(radius)
         bottom = pose[2] - length / 2
         foot.find("pose").text = " ".join(map(str, [*pose[:2], bottom + radius, *pose[3:]]))
         pose[2] += radius / 2

@@ -133,6 +133,7 @@ gcs_logic:
   survey_alt_m: 35.0
   sweep_overlap: 0.3
   max_relays: 13
+  parallel_jobs: 2
   match_radius_m: 25.0
   fail_timeout_s: 8.0
   lost_timeout_s: 45.0        # leave time for a temporary console outage to clear

@@ -26,6 +26,7 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from ..common import EVENT_QOS, LATCHED_QOS, SENSOR_QOS, dist2, dist3, load_scenario, now_s
+from ..coverage import configured_sectors
 from ..radio_model import load_radio_params
 from ..routing import reachable_nodes
 from ..forest_metrics import forest_scores, relay_history
@@ -86,6 +87,9 @@ class MissionMonitor(Node):
         self.done = False
         self.exit_code = None
         self.map = WorldMap.for_scenario(self.sc)
+        sectors = configured_sectors(self.map.mission_area if self.map else None,
+                                     self.sc.get("gcs_logic") or {}, self.gcs_pos)
+        self.coverage_sectors = {sector.id: sector.to_list() for sector in sectors}
         self.r_comm = load_radio_params(self.sc).max_range_m
         self.fence = ({"x": (self.map.geofence[0], self.map.geofence[1]),
                        "y": (self.map.geofence[2], self.map.geofence[3]),
@@ -491,25 +495,29 @@ class MissionMonitor(Node):
 
     def _coverage_metrics(self) -> dict:
         """How much of the organisers' search area the swarm actually flew over."""
-        c: dict = {"sectors": {}, "area_cells": self.area_cells,
+        c: dict = {"sectors": {sector: {} for sector in self.coverage_sectors},
+                   "area_cells": self.area_cells,
                    "cells_visited": len(self.area_visited)}
+        if self.coverage_sectors:
+            c["plan"] = self.coverage_sectors
         if self.area_cells:
             c["area_fraction_overflown"] = round(len(self.area_visited) / self.area_cells, 3)
         plan = self._ev("COVERAGE_PLAN", self.gcs_id)
         if plan:
-            c["plan"] = plan[-1].get("sectors")
             c["survey_alt_m"] = plan[-1].get("survey_alt_m")
             c["lane_spacing_m"] = plan[-1].get("lane_spacing_m")
         for e in self._ev("SECTOR_ASSIGNED", self.gcs_id):
-            c["sectors"].setdefault(e["sector"], {})["assigned_to"] = e.get("uav")
+            if e["sector"] in c["sectors"]:
+                c["sectors"][e["sector"]]["assigned_to"] = e.get("uav")
         for e in self._ev("SECTOR_COVERED", self.gcs_id):
-            c["sectors"].setdefault(e["sector"], {})["covered_t"] = round(e["t"], 1)
+            if e["sector"] in c["sectors"]:
+                c["sectors"][e["sector"]]["covered_t"] = round(e["t"], 1)
         c["sectors_covered"] = sum(1 for v in c["sectors"].values() if "covered_t" in v)
-        c["sectors_planned"] = len(c.get("plan") or c["sectors"])
+        c["sectors_planned"] = len(self.coverage_sectors)
         for u in self.uavs:
             st = self.status.get(u, {}).get("sweep")
-            if st:
-                c["sectors"].setdefault(st["sector"], {})["progress"] = st.get("progress")
+            if st and st["sector"] in c["sectors"]:
+                c["sectors"][st["sector"]]["progress"] = st.get("progress")
         return c
 
     def _relay_metrics(self) -> dict:
@@ -523,7 +531,7 @@ class MissionMonitor(Node):
             a["modes"] = {mode: sum(1 for e in chains if e.get("mode") == mode)
                           for mode in sorted({e.get("mode") for e in chains if e.get("mode")})}
             a["relays_needed_max"] = max((e.get("needed") or 0) for e in chains)
-        if self.forest_scoring:
+        if self.forest_scoring or self.sc.get("gcs_logic", {}).get("parallel_jobs", 1) > 1:
             a.update(relay_history(self.events, self.gcs_id))
         a["relay_assignments"] = len(self._ev("RELAY_ASSIGNED"))
         a["relay_releases"] = len(self._ev("RELAY_RELEASED"))

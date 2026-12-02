@@ -24,6 +24,35 @@ def test_relay_handoff_counts_only_arrivals_at_the_assigned_station():
     assert result["allocation_history"][1]["on_station_s"] == 5
 
 
+def test_parallel_jobs_publish_each_relay_once_until_the_last_job_releases_it():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import pytest
+
+    pytest.importorskip("rclpy")
+    pytest.importorskip("uavx_interfaces.msg")
+    from uavx_swarm.nodes.gcs import Gcs
+
+    point = (40, 0, 60)
+    jobs = {poi: SimpleNamespace(job=SimpleNamespace(id=poi), surveyor=surveyor,
+                                 goals={"relay": point, surveyor: (70, 0, 35)})
+            for poi, surveyor in (("A", "uav1"), ("B", "uav2"))}
+    gcs = SimpleNamespace(cfg={"parallel_jobs": 2}, cplan=SimpleNamespace(works=jobs),
+                          uavs={"relay": {"sysid": 3}}, relay_slots={}, events=Mock())
+    gcs._planned_work = Gcs._planned_work.__get__(gcs)
+    publish = Gcs._publish_relay_changes.__get__(gcs)
+    publish()
+    del jobs["A"]
+    publish()
+    gcs.events.emit.assert_called_once_with("RELAY_ASSIGNED", station=3, previous_uav=None,
+                                            previous_point=None, uav="relay", point=point, target="A")
+    del jobs["B"]
+    publish()
+    gcs.events.emit.assert_called_with("RELAY_RELEASED", station=3, previous_uav="relay",
+                                      previous_point=point, uav=None, point=None, target=None)
+
+
 def test_final_announcement_precedes_recall_and_four_minutes_remain_for_landing():
     import pytest
     from types import SimpleNamespace
