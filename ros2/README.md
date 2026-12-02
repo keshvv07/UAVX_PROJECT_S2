@@ -302,12 +302,12 @@ own id, and the GCS matches it to whichever PoI it announced within 25 m.
 ### Communication strategy
 
 The radio range is 100 m (Q13). The farthest permitted spawn location for a PoI is
-1,207 m from the mast with the 15 m inset.
+1,202 m from the mast at (-615, 0) with the 15 m inset.
 
 ```
-GCS mast -> west-edge midpoint   112 m     1 relay for a live link
-GCS mast -> area centre          610 m     6 relays
-GCS mast -> T10 (485, 485)       1207 m    13 relays
+GCS mast -> west-edge midpoint   115 m     1 relay for a live link
+GCS mast -> area centre          615 m     6 relays
+GCS mast -> T10 (485, 485)       1202 m    13 relays
 ```
 
 The planning hop spacing is about 90 m. The first horizontal hop is about 78 m

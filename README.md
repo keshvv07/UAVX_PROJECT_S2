@@ -14,9 +14,9 @@ The launch apron sits 100 m west of the forest edge. The **100 m** radio range g
 the following distances and relay counts.
 
 ```
-GCS mast → west-edge midpoint   112 m     1 relay for a live link
-GCS mast → area centre          610 m     6 relays
-GCS mast → T10 (485, 485)       1207 m    13 relays
+GCS mast → west-edge midpoint   115 m     1 relay for a live link
+GCS mast → area centre          615 m     6 relays
+GCS mast → T10 (485, 485)       1202 m    13 relays
 ```
 
 The **14-UAV fleet** plans 13 relays and one surveyor for T10, which spawns at mission
