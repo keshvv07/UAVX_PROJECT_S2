@@ -263,7 +263,8 @@ class ScenarioManager(Node):
         if poi["id"] not in self.spawned:
             threading.Thread(target=self._spawn_marker, args=(poi,), daemon=True).start()
         body = {"id": poi["id"], "reported_m": poi.get("reported_m", poi["pos_m"]),
-                "priority": poi["priority"], "survey_s": poi["survey_s"]}
+                "priority": poi["priority"], "survey_s": poi["survey_s"],
+                "emergency": bool(poi.get("emergency"))}
         self.appeared[poi["id"]] = poi
         msg = String()
         msg.data = dumps(body)
@@ -273,7 +274,34 @@ class ScenarioManager(Node):
         if coverable:
             self.poi_pub.publish(msg)
         self.events.emit("POI_APPEARED", poi_id=poi["id"], true_pos=poi["pos_m"], reported=body["reported_m"],
-                         priority=poi["priority"], coverable=coverable, mission_t=round(self._mission_t(), 1))
+                         priority=poi["priority"], coverable=coverable, emergency=bool(poi.get("emergency")),
+                         mission_t=round(self._mission_t(), 1) if self.t0 is not None else 0.0)
+
+    def _emergency_site(self) -> list:
+        """A console emergency PoI without a position: a clear spot inside the search area,
+        away from the trees and the other sites, inside relay coverage when one exists."""
+        spec = self.sc.get("emergency") or {}
+        area = self.map.mission_area if self.map is not None and self.map.mission_area else None
+        if area is None:
+            tg = self.sc.get("targets") or {}
+            area = tg.get("region_m") or [-200.0, 200.0, -200.0, 200.0]
+        x0, x1, y0, y1 = (float(v) for v in area)
+        inset = float(spec.get("inset_m", 15.0))
+        region = (x0 + inset, y0 + inset, x1 - inset, y1 - inset)
+        taken = [p["pos_m"] for p in self.sc["pois"]]
+        fallback = None
+        for _ in range(200):
+            pos = None
+            if self.map is not None:
+                pos = self.map.ground_free_point(self.rng, region, float(spec.get("min_tree_m", 6.0)),
+                                                 taken, float(spec.get("min_separation_m", 15.0)))
+            if pos is None:
+                pos = [round(self.rng.uniform(region[0], region[2]), 1),
+                       round(self.rng.uniform(region[1], region[3]), 1)]
+            fallback = fallback or pos
+            if not self.sc["mission"].get("detection_at_gcs") or self._coverable({"id": "E?", "pos_m": pos}):
+                return [float(pos[0]), float(pos[1])]
+        return [float(fallback[0]), float(fallback[1])]
 
     # ---------------------------------------------------------------- disturbances
     def _on_request(self, msg: String) -> None:
@@ -305,9 +333,14 @@ class ScenarioManager(Node):
                     self.get_logger().warn(f"{kind}: {ev['target']} is the last healthy UAV - skipped")
                     return
                 self.removed.add(ev["target"])
-        if kind == "new_poi" and not ev.get("id"):
-            self.console_poi_count += 1
-            ev["id"] = f"E{self.console_poi_count}"
+        if kind == "new_poi":
+            if not ev.get("id"):
+                self.console_poi_count += 1
+                ev["id"] = f"E{self.console_poi_count}"
+            if not ev.get("pos_m"):
+                ev["pos_m"] = self._emergency_site()
+                ev["random_site"] = True
+            ev["emergency"] = True
         self.events.emit("DISTURBANCE", kind=kind,
                          mission_t=round(self._mission_t(), 1) if self.t0 else None,
                          **{k: v for k, v in ev.items() if k != "type"})
@@ -317,9 +350,12 @@ class ScenarioManager(Node):
                 ang, off = self.rng.uniform(0, 6.283), self.rng.uniform(3.0, 8.0)
                 ev["reported_m"] = [round(ev["pos_m"][0] + off * math.cos(ang), 1),
                                     round(ev["pos_m"][1] + off * math.sin(ang), 1)]
+            spec = self.sc.get("emergency") or {}
             poi = {"id": ev["id"], "pos_m": ev["pos_m"], "reported_m": ev["reported_m"],
-                   "priority": int(ev.get("priority", 5)), "survey_s": float(ev.get("survey_s", 20.0)),
-                   "appear_s": 0.0}
+                   "priority": int(ev.get("priority") or spec.get("priority", 5)),
+                   "survey_s": float(ev.get("survey_s") or spec.get("survey_s", 20.0)),
+                   "appear_s": round(self._mission_t(), 1) if self.t0 is not None else 0.0,
+                   "emergency": True}
             self.sc["pois"].append(poi)
             self._appear(poi)
             return

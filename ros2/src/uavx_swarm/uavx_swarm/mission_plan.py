@@ -45,6 +45,7 @@ ROTATE_EXTRA_PCT = 6.0          # rotate a relay out this far above its fold tri
 IDLE_HOLD_S = 45.0              # an idle aircraft with charge to spare waits this long for new work
 LAUNCH_INTERVAL_S = 20.0        # apron take-off spacing assumed until take-offs are measured
 LOW_LANE_ALT_M = 8.0            # south-lane take-offs leave the apron this high
+APRON_INBOUND_M = 80.0          # a self-managed return this close to its pad holds apron take-offs
 BATTERY_WEIGHT_M = 3.0          # relay roles: metres of travel one % of charge is worth at the far end
 
 
@@ -550,6 +551,40 @@ class ConnectedPlanner:
         if math.isinf(end):
             return math.inf
         return end - self._job_time_s(job) - self.mission_t
+
+    def min_job_s(self, job: PoiView) -> float:
+        """A lower bound for one job: a surveyor climbs, flies straight out, surveys, flies
+        straight back and lands. No chain, no queue. If even this misses the end, nothing can."""
+        d = math.dist(self.gcs[:2], job.pos[:2])
+        alt = self.p.survey_alt_m or 35.0
+        return (alt / self.p.takeoff_mps + 2.0 * d / max(self.p.speed_mps, 0.1) + job.survey_s
+                + alt / self.p.descent_mps + self.p.land_s)
+
+    def time_check(self, job: PoiView, mission_t: float) -> dict:
+        """Mission time a job needs from the pads, the time left, and the latest start.
+
+        `fits` is False only when the job cannot finish and land before the end: work time
+        is over, the lower bound already misses the end, or the planner tried it with the
+        aircraft where they were, deferred it for lack of mission time, and a fresh start
+        from the pads would also be too late (time only runs out)."""
+        end = self.p.end_s if not math.isinf(self.p.end_s) else self.p.mission_time_s
+        if math.isinf(end):
+            return {"fits": True, "needed_s": None, "left_s": None, "start_by_s": None, "reason": ""}
+        needed = self._job_time_s(job)
+        left = end - mission_t
+        out = {"needed_s": round(needed, 1), "left_s": round(left, 1),
+               "start_by_s": round(end - needed, 0), "min_s": round(self.min_job_s(job), 1)}
+        deferred = (self.deferred_jobs.get(job.id) or {}).get("reason", "")
+        if mission_t >= self.p.mission_time_s:
+            reason = "work time is over"
+        elif self.min_job_s(job) > left:
+            reason = f"even a direct flight needs {self.min_job_s(job):.0f} s, {left:.0f} s left"
+        elif deferred.startswith("insufficient mission time") and needed > left:
+            # tried with the aircraft where they are, and a fresh start from the pads is too late too
+            reason = f"{deferred} (needs {needed:.0f} s from the pads, {left:.0f} s left)"
+        else:
+            reason = ""
+        return out | {"fits": not reason, "reason": reason}
 
     def launch_interval_s(self) -> float:
         """Median spacing of recent take-offs (the assumed spacing before there are any)."""
@@ -1269,6 +1304,9 @@ class ConnectedPlanner:
                     continue             # a long chain leaves the apron in formation order
                 if apron and self.p.takeoff_lanes and self._arrivals_on(fleet, self._side(u)):
                     continue             # this half of the apron is landing; the other half launches
+                if apron and self._inbound_over_apron(homeward):
+                    continue             # an aircraft flying itself home is descending onto the apron:
+                                         # a take-off now would park below it and trap both
             if returning and math.dist(u.pos[:2], u.pad[:2]) <= self.p.pad_arrival_m:
                 landing = (u.pos, (u.pos[0], u.pos[1], 0.0))
                 spans[uid] = landing
@@ -1314,6 +1352,13 @@ class ConnectedPlanner:
                 else:
                     spans.pop(uid, None)
                     queue_blocked = queue_blocked or (apron and work.chain.relays >= self.p.caterpillar_relays)
+
+    def _inbound_over_apron(self, homeward) -> bool:
+        """A self-managed return (battery or lost link) near its pad. Its companion descends
+        only when the airspace below is clear, and the planner cannot steer it, so nobody
+        launches into that airspace until it is down."""
+        return any(u.airborne and u.state == "RETURN"
+                   and math.dist(u.pos[:2], u.pad[:2]) <= APRON_INBOUND_M for u in (homeward or {}).values())
 
     def _surveyor_launch_ready(self, work: Work, fleet: dict[str, UavView]) -> bool:
         relays = [fleet[uid] for uid in work.goals if uid != work.surveyor]

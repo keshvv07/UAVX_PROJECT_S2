@@ -43,6 +43,41 @@ the surveyor last, timed to reach its target as the chain completes. A low aircr
 only its own formation home (`ConnectedPlanner._low_aircraft`); if it gets no guarded leg
 home for 20 s the whole fleet folds as before.
 
+GC1 time check and emergency PoIs (2 Dec 2026, later):
+
+![Emergency PoIs and the time check](architecture_time_check.png)
+
+Vector version: [architecture_time_check.svg](architecture_time_check.svg).
+
+* **Pad charge 30 s** (`companion.recharge.pad_s`); every landing charges to 100 %.
+* **Emergency PoIs, any time, any number.** The console's *Emergency PoIs* box (or
+  `tools/emergency_pois.py`) posts `new_poi` with a count, a priority and an optional
+  point; it can repeat every N s. `control_panel` expands the count into single requests,
+  `scenario_manager` draws a clear site inside relay coverage when no point is given
+  (`emergency:` block), spawns the marker, announces it on `/scenario/poi` and logs a
+  `DISTURBANCE`. A priority 5 PoI goes to the head of the GCS queue. Requests after the
+  fleet has been recalled are refused with the reason.
+* **Time check** (`gcs_logic.time_check`). Every planning pass, `Gcs._time_check` asks
+  `ConnectedPlanner.time_check` for each open PoI: the job time from the pads
+  (take-offs, transit, survey, fold, landings), the time left to the land-by time
+  (`duration_s − 20`) and the latest start. A PoI is marked `NO_TIME` (event
+  `POI_NO_TIME`, never flown) only when work time is over, when even a direct flight
+  (`min_job_s`) misses the end, or when the planner tried it with the aircraft where they
+  were, deferred it for lack of time, and a fresh start from the pads is also too late.
+* **Clean end.** When the last scheduled PoI has appeared and every PoI is `DONE` or
+  `NO_TIME`, the GCS recalls the fleet; otherwise the recall comes at
+  `mission_time_s` (2600 s). Every job already admitted can land by 2680 s.
+* **Apron safety.** No aircraft takes off from the apron while an aircraft flying
+  itself home (self-managed `RETURN`) is within 80 m of its pad
+  (`ConnectedPlanner._inbound_over_apron`); a take-off under it trapped both and ran the
+  returning aircraft's battery flat in a seed-23 run.
+* **Console PoI table:** priority (P1 Routine … P5 Emergency, with the aged queue
+  priority), type (scheduled / emergency), time it appeared, status, surveyor, time check
+  (start-by and slack, or "no time" with what it needs), report latency, hops.
+* **Referee.** `pass.pois_out_of_time: declared` accepts the GCS's `NO_TIME` verdict;
+  `allowed` excuses only a PoI that could not fit even if started when it appeared. The
+  strict done count and both judgements are in `summary.json` (`metrics.out_of_time`).
+
 ## The stack as built
 
 ```
@@ -137,10 +172,10 @@ Companions hold on a lost route and retry pending radio frames after it returns.
 | Node | Sees | Decides |
 |---|---|---|
 | `companion` | its own autopilot, its camera, radio frames that reach it, the last orders and chain it was told about | when a guarded leg has finished, when to hold for a route, which neighbour to route through |
-| `gcs` | the radio frames that reach it (directly or forwarded), the map | which target can be reached, who flies each anchor, which flight legs to admit, and when to recall |
+| `gcs` | the radio frames that reach it (directly or forwarded), the map | which target can be reached, whether time still allows it (`NO_TIME`), who flies each anchor, which flight legs to admit, and when to recall |
 | `radio_net` | ground truth, the map, injected impairments | whether each frame arrives, when, and why not |
-| `scenario_manager` | the scenario, the run seed, UAV status | when each PoI appears, and executes what the control console injects |
-| `control_panel` | everything on the ROS graph | nothing - it can only inject disturbances, which is the only power an evaluator grading a run should have |
+| `scenario_manager` | the scenario, the run seed, UAV status | when each PoI appears, where a random emergency PoI goes, and executes what the control console injects |
+| `control_panel` | everything on the ROS graph | nothing - it can only inject disturbances (including any number of emergency PoIs), which is the only power an evaluator grading a run should have |
 | `mission_monitor` | ground truth and every event | the verdict |
 
 The referee observes Gazebo and radio state independently and measures airborne route

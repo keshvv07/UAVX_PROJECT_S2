@@ -31,7 +31,7 @@ PASS_KEYS = {
     "all_landed", "allow_failure_of", "pad_error_m", "max_speed_mps", "max_alt_m",
     "min_separation_m", "waypoints_reached", "pois_detected", "geolocation_error_m",
     "images_saved", "reports_at_gcs", "disturbances_handled", "report_latency_s",
-    "live_report_latency_s", "live_pois", "pois_completed",
+    "live_report_latency_s", "live_pois", "pois_completed", "pois_out_of_time",
     "reallocations_min", "max_lost_declarations", "failure_detection_max_s",
     "clean_unicast_pdr_min", "status_pdr_min", "emergency_poi", "coverage_fraction_min", "sectors_covered",
     "multi_hop_reports_min", "all_reports_relayed", "relays_on_station_min",

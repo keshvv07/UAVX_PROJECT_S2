@@ -52,7 +52,7 @@ ALLOWED = {
     "jamming": {"center_m", "radius_m", "attenuation_db", "duration_s"},
     "battery": {"target", "pct"},
     "endurance": {"target", "minutes"},
-    "new_poi": {"id", "pos_m", "reported_m", "priority", "survey_s"},
+    "new_poi": {"id", "pos_m", "reported_m", "priority", "survey_s", "count"},
     "clear_impairments": set(),
 }
 MAX_EVENTS = 600
@@ -82,6 +82,9 @@ class ControlPanel(Node):
         self.log: list[dict] = []
         self.relay_slots = {}
         self.relay_changes = []
+        self.poi_meta: dict[str, dict] = {}     # appeared at (mission s), emergency, time check
+        self.recall = None
+        self.emergency_cfg = self.sc.get("emergency") or {}
         self.t0 = None
         self.injections = 0
         self._lock = threading.Lock()
@@ -160,9 +163,20 @@ class ControlPanel(Node):
                                            "latency_s": None, "hops": None})
                 if ev["type"] == "POI_QUEUE":
                     poi.update({key: ev[key] for key in ("status", "priority", "effective_priority", "owner")})
+                    for key in ("start_by_s", "reason"):
+                        poi[key] = ev.get(key)
                 return
-            if ev.get("type") == "POI_APPEARED" and self.sc["mission"].get("detection_at_gcs"):
-                return
+            if ev.get("type") == "POI_APPEARED":
+                meta = self.poi_meta.setdefault(ev["poi_id"], {})
+                meta.update(appeared_t=ev.get("mission_t"), emergency=bool(ev.get("emergency")),
+                            coverable=ev.get("coverable", True))
+                if self.sc["mission"].get("detection_at_gcs"):
+                    return                    # the true position stays with the referee
+            if ev.get("type") == "POI_NO_TIME":
+                self.poi_meta.setdefault(ev["poi_id"], {}).update(
+                    no_time=True, needed_s=ev.get("needed_s"), left_s=ev.get("left_s"))
+            if ev.get("type") == "RECALL":
+                self.recall = {"reason": ev.get("reason"), "mission_t": ev.get("mission_t")}
             if ev.get("type") in ("RELAY_ASSIGNED", "RELAY_REALLOCATED", "RELAY_RELEASED") and "station" in ev:
                 if ev["uav"]:
                     self.relay_slots[ev["station"]] = ev
@@ -200,7 +214,11 @@ class ControlPanel(Node):
                 "uavs": uavs,
                 "gcs": {"id": self.sc["gcs"].get("id", "gcs"), "pos": list(self.gcs_pos)},
                 "links": list(self.links),
-                "pois": list(self.pois.values()),
+                "pois": [dict(p, **self.poi_meta.get(p["id"], {})) for p in self.pois.values()],
+                "recall": self.recall,
+                "emergency": {"priority": int(self.emergency_cfg.get("priority", 5)),
+                              "max_per_request": int(self.emergency_cfg.get("max_per_request", 20)),
+                              "dropped": sum(1 for m in self.poi_meta.values() if m.get("emergency"))},
                 "radio": self.radio_stats,
                 "chain": chain if self.relay_slots or not self.sc["mission"].get("detection_at_gcs") else None,
                 "relay_slots": list(self.relay_slots.values()),
@@ -232,6 +250,8 @@ class ControlPanel(Node):
             return 400, {"error": "ber must be between 0 and 1"}
         if kind == "packet_loss" and not 0.0 <= float(body.get("loss", 0.0)) <= 1.0:
             return 400, {"error": "loss must be between 0 and 1"}
+        if kind == "new_poi":
+            return self._inject_pois(body)
         msg = String()
         msg.data = dumps(dict(body, source="control_panel"))
         self.inject_pub.publish(msg)
@@ -240,6 +260,41 @@ class ControlPanel(Node):
         self.events.emit("PANEL_INJECT", **{k: v for k, v in body.items() if k != "type"}, kind=kind)
         self.get_logger().warn(f"panel injected {kind} {json.dumps({k: v for k, v in body.items() if k != 'type'})}")
         return 200, {"ok": True, "injected": kind}
+
+    def _inject_pois(self, body: dict) -> tuple[int, dict]:
+        """One or many emergency PoIs, at a point or (no pos_m) at random clear sites."""
+        if self.recall is not None:
+            return 409, {"error": f"the fleet was recalled at mission t = {self.recall['mission_t']} s "
+                                  f"({self.recall['reason']}): no new PoI can be flown"}
+        cap = int(self.emergency_cfg.get("max_per_request", 20))
+        try:
+            count = int(body.get("count", 1))
+            priority = int(body.get("priority") or self.emergency_cfg.get("priority", 5))
+            pos = body.get("pos_m")
+            pos = None if pos in (None, [], "") else [float(pos[0]), float(pos[1])]
+        except (TypeError, ValueError, IndexError):
+            return 400, {"error": "count, priority and pos_m must be numbers"}
+        if not 1 <= count <= cap:
+            return 400, {"error": f"count must be 1..{cap}"}
+        if not 1 <= priority <= 5:
+            return 400, {"error": "priority must be 1..5"}
+        if pos is not None and count > 1:
+            return 400, {"error": "several PoIs at one point: leave the position empty for random sites"}
+        base = {k: v for k, v in body.items() if k not in ("type", "count", "pos_m", "priority")}
+        for _ in range(count):
+            req = dict(base, type="new_poi", priority=priority, source="control_panel")
+            if pos is not None:
+                req["pos_m"] = pos
+            msg = String()
+            msg.data = dumps(req)
+            self.inject_pub.publish(msg)
+        with self._lock:
+            self.injections += count
+        self.events.emit("PANEL_INJECT", kind="new_poi", count=count, priority=priority,
+                         pos_m=pos or "random")
+        self.get_logger().warn(f"panel injected {count} emergency PoI(s), priority {priority}, "
+                               f"{'at ' + str(pos) if pos else 'random sites'}")
+        return 200, {"ok": True, "injected": "new_poi", "count": count}
 
     def destroy_node(self):
         try:
@@ -364,7 +419,9 @@ PAGE = r"""<!doctype html>
       <th>buf</th><th>sweep</th><th></th></tr></thead><tbody id="fleet"></tbody></table>
     </section>
     <section><h2>Points of interest</h2>
-      <table><thead><tr><th>PoI</th><th>Priority</th><th>Queue priority</th><th>Status</th><th>Surveyor</th><th>Report</th><th>Hops</th></tr></thead>
+      <div class="muted" style="font-size:11px;margin:-4px 0 6px" id="poisum">-</div>
+      <table><thead><tr><th>PoI</th><th>Priority</th><th>Type</th><th>Appeared</th><th>Status</th>
+      <th>Surveyor</th><th>Time check</th><th>Report</th><th>Hops</th></tr></thead>
       <tbody id="pois"></tbody></table>
     </section>
   </div>
@@ -403,13 +460,27 @@ PAGE = r"""<!doctype html>
         <select id="endtgt"></select>
         <input type="number" id="endmin" value="15" min="1" max="60" title="minutes">
         <button class="go" id="endgo">Apply</button></div>
-      <div class="row"><label>New PoI</label>
-        <input type="number" id="px" value="120" title="east (m)">
-        <input type="number" id="py" value="120" title="north (m)">
-        <input type="number" id="ppri" value="5" min="1" max="5" title="priority">
-        <button class="go" id="poigo">Drop</button></div>
       <div class="row"><span class="muted" style="font-size:11px">
-        Click the map to place a jamming zone (shift-click: a new PoI).</span></div>
+        Click the map to place a jamming zone (shift-click: an emergency PoI position).</span></div>
+    </section>
+    <section><h2>Emergency PoIs</h2>
+      <div class="row"><label for="ecount">How many</label>
+        <input type="number" id="ecount" value="1" min="1" max="20" title="PoIs per drop">
+        <label for="ppri" style="min-width:0">priority</label>
+        <input type="number" id="ppri" value="5" min="1" max="5" title="priority 1-5"></div>
+      <div class="row"><label for="eplace">Where</label>
+        <select id="eplace" style="width:auto"><option value="random">random clear sites</option>
+        <option value="point">at east / north</option></select>
+        <input type="number" id="px" value="120" title="east (m)">
+        <input type="number" id="py" value="120" title="north (m)"></div>
+      <div class="row"><label></label><button class="go" id="poigo">Drop now</button>
+        <span class="muted" style="font-size:11px" id="emsg"></span></div>
+      <div class="row"><label for="eevery">Repeat every</label>
+        <input type="number" id="eevery" value="120" min="10" max="1800" title="seconds of mission time">
+        <span class="muted" style="font-size:11px">s</span>
+        <button class="go" id="eauto">Start</button></div>
+      <div class="row"><span class="muted" style="font-size:11px" id="eauto_state">
+        repeat off: drop as many as you like, whenever you like</span></div>
     </section>
     <section><h2>Event log</h2><div id="log"></div></section>
   </div>
@@ -452,8 +523,28 @@ $("jamgo").onclick = () => post({type:"jamming", center_m:[+$("jx").value, +$("j
 $("clear").onclick = () => post({type:"clear_impairments"});
 $("battgo").onclick = () => post({type:"battery", target:$("batttgt").value, pct:+$("battpct").value});
 $("endgo").onclick = () => post({type:"endurance", target:$("endtgt").value, minutes:+$("endmin").value});
-$("poigo").onclick = () => post({type:"new_poi", pos_m:[+$("px").value, +$("py").value],
-  priority:+$("ppri").value});
+function dropEmergency(){
+  const body = {type:"new_poi", priority:+$("ppri").value, count:+$("ecount").value || 1};
+  if ($("eplace").value === "point") { body.pos_m = [+$("px").value, +$("py").value]; body.count = 1; }
+  return post(body).then(j => { if (j.ok) $("emsg").textContent =
+    `${j.count} dropped at t = ${S && S.mission_t != null ? S.mission_t : "-"} s`; return j; });
+}
+$("poigo").onclick = dropEmergency;
+let AUTO = null, AUTO_NEXT = null;
+$("eauto").onclick = () => {
+  if (AUTO) { clearInterval(AUTO); AUTO = null; $("eauto").textContent = "Start";
+    $("eauto_state").textContent = "repeat off"; return; }
+  const every = Math.max(10, +$("eevery").value || 120);
+  AUTO_NEXT = (S && S.mission_t != null ? S.mission_t : 0);
+  $("eauto").textContent = "Stop";
+  AUTO = setInterval(() => {
+    if (!S || S.mission_t == null) return;
+    if (S.recall) { clearInterval(AUTO); AUTO = null; $("eauto").textContent = "Start";
+      $("eauto_state").textContent = "repeat stopped: fleet recalled"; return; }
+    if (S.mission_t >= AUTO_NEXT) { dropEmergency(); AUTO_NEXT = S.mission_t + every; }
+    $("eauto_state").textContent = `repeat on: ${$("ecount").value} every ${every} s, next at t = ${AUTO_NEXT.toFixed(0)} s`;
+  }, 1000);
+};
 function kill(id){
   if (confirm(`Switch off ${id} in flight? Its motors stop and it falls.`))
     post({type:"uav_failure", target:id});
@@ -514,10 +605,10 @@ function draw(){
   }
   (S.pois||[]).forEach(p => {
     const done = p.status === "DONE", rep = p.status === "REPORTED";
-    cx.fillStyle = done ? "#3fb950" : rep ? "#d29922" : "#f85149";
+    cx.fillStyle = done ? "#3fb950" : rep ? "#d29922" : p.status === "NO_TIME" ? "#6e7681" : "#f85149";
     cx.beginPath(); cx.arc(X(p.pos[0]), Y(p.pos[1]), 4.5, 0, 7); cx.fill();
     cx.fillStyle = "#8b949e"; cx.font = "10px sans-serif";
-    cx.fillText(p.id, X(p.pos[0])+7, Y(p.pos[1])+3);
+    cx.fillText(`${p.id} P${p.priority}`, X(p.pos[0])+7, Y(p.pos[1])+3);
   });
   if (S.gcs){ const g = S.gcs.pos;
     cx.fillStyle = "#e6edf3";
@@ -545,7 +636,7 @@ cv.onclick = e => {
   const r = cv.getBoundingClientRect();
   const [ex, nn] = VIEW.inv((e.clientX-r.left) * cv.width/r.width,
                             (e.clientY-r.top) * cv.height/r.height);
-  if (e.shiftKey){ $("px").value = ex.toFixed(0); $("py").value = nn.toFixed(0); }
+  if (e.shiftKey){ $("px").value = ex.toFixed(0); $("py").value = nn.toFixed(0); $("eplace").value = "point"; }
   else { $("jx").value = ex.toFixed(0); $("jy").value = nn.toFixed(0); }
 };
 
@@ -566,15 +657,39 @@ function fleet(){
       <td><button class="kill" ${final?"disabled":""} onclick="kill('${u.id}')">kill</button></td></tr>`;
   }).join("");
 }
+const PRI = {5:["Emergency","#f85149"],4:["High","#ff8c42"],3:["Medium","#d29922"],2:["Low","#58a6ff"],1:["Routine","#8b949e"]};
+function mmss(v){ if (v == null) return "-"; const s = Math.max(0, Math.round(v));
+  return `${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`; }
 function pois(){
-  $("pois").innerHTML = [...(S.pois||[])].sort((a,b) => (b.effective_priority ?? b.priority) - (a.effective_priority ?? a.priority)).map(p => {
+  const list = [...(S.pois||[])];
+  const rank = p => (p.status === "DONE" ? -10 : 0) + (p.effective_priority ?? p.priority);
+  list.sort((a,b) => rank(b) - rank(a) || (a.appeared_t ?? 0) - (b.appeared_t ?? 0));
+  const done = list.filter(p => p.status === "DONE").length, notime = list.filter(p => p.status === "NO_TIME").length;
+  const em = list.filter(p => p.emergency).length;
+  $("poisum").textContent = `${list.length} known | ${done} done | ${notime} out of time | ${em} emergency`
+    + (S.recall ? ` | fleet recalled at ${S.recall.mission_t} s: ${S.recall.reason}` : "");
+  $("pois").innerHTML = list.map(p => {
     const lat = p.latency_s == null ? "-" : p.latency_s.toFixed(1) + " s";
-    const cls = p.latency_s == null ? "" : p.latency_s <= 10 ? ' class="dot" ' : ' class="warnrow" ';
-    const col = p.status === "DONE" ? "var(--ok)" : p.status === "REPORTED" ? "var(--warn)" : "var(--bad)";
+    const col = p.status === "DONE" ? "var(--ok)" : p.status === "REPORTED" ? "var(--warn)"
+      : p.status === "NO_TIME" ? "var(--dim)" : "var(--bad)";
+    const [name, pc] = PRI[p.priority] || ["", "#8b949e"];
+    const eff = p.effective_priority ?? p.priority;
+    const aged = eff !== p.priority ? ` <span class="muted" title="queue priority after waiting">&rarr;${eff}</span>` : "";
+    const pri = `<span class="pill" style="color:${pc};border-color:${pc}">P${p.priority} ${name}</span>${aged}`;
+    let tc = "-";
+    if (p.status === "NO_TIME") tc = `<span class="warnrow" title="${p.reason||""}">no time (needs ${mmss(p.needed_s)}, ${mmss(p.left_s)} left)</span>`;
+    else if (p.status === "DONE") tc = '<span style="color:var(--ok)">done</span>';
+    else if (p.start_by_s != null && S.mission_t != null) {
+      const slack = p.start_by_s - S.mission_t;
+      tc = slack >= 0 ? `start by ${mmss(p.start_by_s)} (${mmss(slack)} slack)`
+                      : '<span class="warnrow">late</span>';
+    }
     return `<tr><td><span class="dot" style="background:${col}"></span>${p.id}</td>
-      <td>${p.priority}</td><td>${p.effective_priority ?? p.priority}</td><td>${p.status}</td><td>${p.owner || "-"}</td><td${p.latency_s!=null&&p.latency_s>10?' class="warnrow"':''}>${lat}</td>
+      <td>${pri}</td><td>${p.emergency ? '<span style="color:var(--bad)">emergency</span>' : "scheduled"}</td>
+      <td>${mmss(p.appeared_t)}</td><td>${p.status}</td><td>${p.owner || "-"}</td><td>${tc}</td>
+      <td${p.latency_s!=null&&p.latency_s>10?' class="warnrow"':''}>${lat}</td>
       <td>${p.hops==null?"-":p.hops}</td></tr>`;
-  }).join("") || '<tr><td colspan="7" class="muted">none announced yet</td></tr>';
+  }).join("") || '<tr><td colspan="9" class="muted">none announced yet</td></tr>';
 }
 function logs(){
   const el = $("log"), near = el.scrollTop + el.clientHeight > el.scrollHeight - 30;
